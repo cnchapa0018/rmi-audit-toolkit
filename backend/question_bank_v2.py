@@ -1,6 +1,8 @@
 """
 RMI vNext Question Bank Seeder
-Reads the 150-question JSON spec and populates the database.
+Reads the canonical question-bank JSON (backend/04-question-bank.json,
+157 questions including the OPERATIONS-perspective LC.1-OP*/LC.3-OP* items)
+and populates the database.
 """
 import json
 import os
@@ -48,17 +50,25 @@ DOMAIN_DESCRIPTIONS = {
 
 
 def _locate_json() -> Path:
-    """Find the question bank JSON relative to this file."""
+    """Find the canonical question bank JSON.
+
+    Mirrors the candidate order used by the b2d3f4a5c6e7 Alembic migration's
+    ``_locate_bank`` so a fresh seed and a migrated database always read the
+    same file: backend/04-question-bank.json first, then the /app container
+    path. (An older docs/rmi-vnext/ copy diverged from this bank and has been
+    removed — see docs/rmi-vnext/QUESTION_BANK_MOVED.md.)
+    """
     candidates = [
-        Path(__file__).resolve().parent.parent / "docs" / "rmi-vnext" / "04-question-bank.json",
         Path(__file__).resolve().parent / "04-question-bank.json",
+        Path("/app/04-question-bank.json"),
     ]
     for p in candidates:
         if p.exists():
             return p
     raise FileNotFoundError(
         "Could not find 04-question-bank.json. "
-        "Place it in docs/rmi-vnext/ or in the backend/ directory."
+        "The canonical copy lives in the backend/ directory "
+        "(or /app inside the container)."
     )
 
 
@@ -109,7 +119,7 @@ def seed_domains_and_subdomains(db: Session) -> dict:
 
 def seed_question_bank_v2(db: Session) -> int:
     """
-    Seed all 150 questions from the JSON spec.
+    Seed all questions from the canonical JSON spec (157 incl. OPERATIONS).
     Returns the count of questions inserted (skips existing by question_code).
     """
     maps = seed_domains_and_subdomains(db)
@@ -152,7 +162,13 @@ def seed_question_bank_v2(db: Session) -> int:
                     is_critical=q.get("is_critical", False),
                     evidence_required=q.get("evidence_required", False),
                     evidence_guidance=q.get("evidence_guidance"),
-                    scoring_rubric=json.dumps(q.get("scoring_rubric", {})),
+                    # Store the dict itself — the column is JSON. An older seed
+                    # json.dumps'd this (double-encoding it into a string);
+                    # consumers still defensively parse both shapes because
+                    # existing databases hold string rows, but new rows must be
+                    # real objects (matches what the b2d3f4a5c6e7 migration
+                    # inserts).
+                    scoring_rubric=q.get("scoring_rubric", {}),
                     iso_55001_clause=q.get("iso_55001_clause"),
                     calibration_anchor=q.get("calibration_anchor"),
                     practice_link=q.get("practice_link"),

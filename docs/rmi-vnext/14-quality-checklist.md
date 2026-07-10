@@ -21,7 +21,7 @@ This checklist validates that all RMI vNext deliverables meet the quality standa
 | 01 | As-Is Specification | 01-as-is-spec.md | ✅ | ☐ | All [OBSERVED] claims have path:line refs |
 | 02 | Scale Blockers | 02-scale-blockers.md | ✅ | ☐ | 14 blockers: 2 CRITICAL, 7 HIGH, 5 MEDIUM |
 | 03 | vNext Framework Architecture | 03-vnext-framework.md | ✅ | ☐ | 5 domains × 3 subdomains |
-| 04 | Question Bank JSON | 04-question-bank.json | ✅ | ☐ | 150 questions across 15 subdomains |
+| 04 | Question Bank JSON | backend/04-question-bank.json | ✅ | ☐ | 157 questions across 15 subdomains |
 | 05 | Question Catalog Documentation | 05-question-catalog.md | ✅ | ☐ | v1→vNext question mapping included |
 | 06 | Assessment Routing Rules | 06-routing-rules.md | ✅ | ☐ | QuickScan/Standard/DeepDive logic |
 | 07 | Scoring Model Specification | 07-scoring-model.md | ✅ | ☐ | Rebalanced scale, evidence hard-reject |
@@ -117,12 +117,12 @@ This checklist validates that all RMI vNext deliverables meet the quality standa
 
 | From | References | To | Valid |
 |------|-----------|-----|-------|
-| 05-question-catalog | v1 question mapping | 04-question-bank.json | ☐ |
+| 05-question-catalog | v1 question mapping | backend/04-question-bank.json | ☐ |
 | 06-routing-rules | Industry weight overrides | 07-scoring-model | ☐ |
 | 07-scoring-model | Practice Library recommendation | 09-practice-library | ☐ |
 | 09-practice-library | Maturity level descriptions | 10-maturity-pathways | ☐ |
 | 10-maturity-pathways | Score interpretation | 07-scoring-model | ☐ |
-| 11-calibration-protocol | Question rubrics | 04-question-bank.json | ☐ |
+| 11-calibration-protocol | Question rubrics | backend/04-question-bank.json | ☐ |
 | 12-report-templates | Scoring data bindings | 07-scoring-model | ☐ |
 | 12-report-templates | Benchmark data | 08-benchmarking-spec | ☐ |
 | 12-report-templates | Recommendations | 09-practice-library | ☐ |

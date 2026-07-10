@@ -4,6 +4,7 @@ Selects questions based on assessment mode (QuickScan / Standard / DeepDive),
 respondent role, and optional industry module.
 """
 import json
+import logging
 from typing import List, Dict, Optional
 from sqlalchemy.orm import Session
 
@@ -11,6 +12,8 @@ from models_v2 import (
     QuestionV2, Subdomain, Domain, AssessmentV2,
     AssessmentMode, TargetRoleV2, IndustryModule
 )
+
+logger = logging.getLogger(__name__)
 
 
 class RoutingEngine:
@@ -156,10 +159,35 @@ class RoutingEngine:
                 selected.extend(non_critical[:remaining_slots])
 
             # Ensure a per-subdomain minimum by back-filling from the wider pool.
+            # OPERATIONS-targeted questions are perception questions meant only
+            # for Operations respondents (e.g. LC.1-OP*, LC.3-OP*) — exclude them
+            # from the back-fill pool for every other role so they never leak to
+            # non-Operations respondents. When the respondent IS Operations,
+            # non_critical above is already filtered to OPERATIONS-only, so this
+            # exclusion is a no-op for that role.
             if len(selected) < self.STANDARD_MIN_PER_SUBDOMAIN:
                 chosen_ids = {q.id for q in selected}
-                extras = [q for q in candidates if q.id not in chosen_ids]
+                extras = [
+                    q for q in candidates
+                    if q.id not in chosen_ids
+                    and (
+                        respondent_role == TargetRoleV2.OPERATIONS
+                        or q.target_role != TargetRoleV2.OPERATIONS
+                    )
+                ]
                 selected.extend(extras[: self.STANDARD_MIN_PER_SUBDOMAIN - len(selected)])
+                if len(selected) < self.STANDARD_MIN_PER_SUBDOMAIN:
+                    # Deliberate trade-off: correctness over the count floor.
+                    # Rather than leak OPERATIONS perception questions to other
+                    # roles, this subdomain runs short — make that visible.
+                    logger.warning(
+                        "Standard routing under-filled subdomain %s for role %s: "
+                        "%d of %d questions (remaining candidates are "
+                        "OPERATIONS-targeted or already selected)",
+                        sd.code,
+                        respondent_role.value if respondent_role else None,
+                        len(selected), self.STANDARD_MIN_PER_SUBDOMAIN,
+                    )
 
             for q in selected:
                 questions.append(self._format_question(q, sd))

@@ -325,7 +325,12 @@ def upgrade() -> None:
     sa.Column('question_text', sa.Text(), nullable=False),
     sa.Column('domain', sa.Enum('WC', 'LC', 'WM', 'AI', 'SG', name='domaintype'), nullable=False),
     sa.Column('subdomain_id', sa.Integer(), nullable=False),
-    sa.Column('target_role', sa.Enum('TECHNICIAN', 'SUPERVISOR', 'MANAGER', 'PLANNER', 'RELIABILITY_ENGINEER', name='targetrolev2'), nullable=False),
+    # OPERATIONS included at create time: on a fresh single-invocation chain
+    # run, b2d3f4a5c6e7's autocommit ALTER TYPE cannot see this (uncommitted)
+    # type, so the value must exist from the start. Stamped/incremental DBs
+    # get it via that migration's ALTER TYPE instead (order is identical —
+    # ADD VALUE appends).
+    sa.Column('target_role', sa.Enum('TECHNICIAN', 'SUPERVISOR', 'MANAGER', 'PLANNER', 'RELIABILITY_ENGINEER', 'OPERATIONS', name='targetrolev2'), nullable=False),
     sa.Column('question_type', sa.String(length=20), nullable=False),
     sa.Column('answer_options', sa.JSON(), nullable=True),
     sa.Column('weight', sa.Float(), nullable=True),
@@ -454,7 +459,7 @@ def upgrade() -> None:
     sa.Column('id', sa.Integer(), nullable=False),
     sa.Column('assessment_id', sa.Integer(), nullable=False),
     sa.Column('question_id', sa.Integer(), nullable=False),
-    sa.Column('respondent_role', sa.Enum('TECHNICIAN', 'SUPERVISOR', 'MANAGER', 'PLANNER', 'RELIABILITY_ENGINEER', name='targetrolev2'), nullable=True),
+    sa.Column('respondent_role', sa.Enum('TECHNICIAN', 'SUPERVISOR', 'MANAGER', 'PLANNER', 'RELIABILITY_ENGINEER', 'OPERATIONS', name='targetrolev2'), nullable=True),
     sa.Column('response_value', sa.String(length=500), nullable=True),
     sa.Column('numeric_score', sa.Float(), nullable=True),
     sa.Column('evidence_status', sa.Enum('NOT_REQUIRED', 'PENDING_EVIDENCE', 'PENDING_VERIFICATION', 'ACCEPTED', 'REJECTED', name='evidencestatus'), nullable=True),

@@ -30,8 +30,7 @@ depends_on: Union[str, Sequence[str], None] = None
 def _locate_bank() -> Union[str, None]:
     here = os.path.dirname(os.path.abspath(__file__))
     candidates = [
-        os.path.join(here, "..", "..", "04-question-bank.json"),  # backend/
-        os.path.join(here, "..", "..", "..", "docs", "rmi-vnext", "04-question-bank.json"),
+        os.path.join(here, "..", "..", "04-question-bank.json"),  # backend/ (canonical)
         "/app/04-question-bank.json",
     ]
     for c in candidates:
@@ -63,11 +62,20 @@ def upgrade() -> None:
     bind = op.get_bind()
 
     # 1) Add the enum value. On Postgres this must be committed before it can be
-    #    used, so run it on a separate autocommit connection.
+    #    used, so run it on a separate autocommit connection. Guard on the type
+    #    being VISIBLE to that connection: in a fresh single-invocation chain
+    #    run the baseline created targetrolev2 in the still-open transaction
+    #    (already including OPERATIONS), so the autocommit connection can
+    #    neither see it nor needs to alter it. Only stamped/incremental DBs
+    #    (type committed long ago, value missing) take the ALTER path.
     if bind.dialect.name == "postgresql":
         with bind.engine.connect() as c:
             c = c.execution_options(isolation_level="AUTOCOMMIT")
-            c.execute(sa.text("ALTER TYPE targetrolev2 ADD VALUE IF NOT EXISTS 'OPERATIONS'"))
+            type_committed = c.execute(
+                sa.text("SELECT 1 FROM pg_type WHERE typname = 'targetrolev2'")
+            ).scalar()
+            if type_committed:
+                c.execute(sa.text("ALTER TYPE targetrolev2 ADD VALUE IF NOT EXISTS 'OPERATIONS'"))
 
     # 2) Insert any operations questions not already present (idempotent).
     path = _locate_bank()

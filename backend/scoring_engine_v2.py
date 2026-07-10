@@ -8,6 +8,7 @@ from typing import Dict, List, Optional, Tuple
 from datetime import datetime
 from statistics import stdev, mean
 import json
+import logging
 
 from models_v2 import (
     AssessmentV2, ResponseV2, QuestionV2, SubdomainScore,
@@ -15,6 +16,8 @@ from models_v2 import (
     AssessmentMode, EvidenceStatus, TargetRoleV2,
     CMMSUploadV2,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class ScoringEngineV2:
@@ -25,13 +28,20 @@ class ScoringEngineV2:
       Question → Subdomain → Domain → Overall RMI
     """
 
-    # ── Role weights (sum = 1.00) ──
+    # ── Role weights ──
+    # The five core roles sum to 1.00. Weights are *relative* — each response's
+    # contribution is normalized by the weighted denominator, so adding a role
+    # does not dilute the others. See SCORING_POLICY.md §3.
     ROLE_WEIGHTS: Dict[str, float] = {
         "TECHNICIAN":          0.35,
         "SUPERVISOR":          0.20,
         "MANAGER":             0.15,
         "PLANNER":             0.15,
         "RELIABILITY_ENGINEER": 0.15,
+        # Operations respondents inform LC subdomain scores at neutral weight
+        # AND drive the maintenance–ops alignment report. 0.20 matches the
+        # historical unknown-role fallback, so existing scores are unchanged.
+        "OPERATIONS":          0.20,
     }
 
     # ── Maturity level boundaries ──
@@ -264,7 +274,17 @@ class ScoringEngineV2:
                 })
 
             role_key = resp.respondent_role.value if resp.respondent_role else ""
-            role_w = self.ROLE_WEIGHTS.get(role_key, 0.20)  # unroled/unknown → neutral 0.20
+            role_w = self.ROLE_WEIGHTS.get(role_key)
+            if role_w is None:
+                # Unroled/unknown → neutral 0.20, but make it visible: an
+                # unmapped role usually means ROLE_WEIGHTS wasn't updated when
+                # a new respondent role was added.
+                logger.warning(
+                    "Unmapped respondent role %r on response %s (assessment %s) — "
+                    "falling back to neutral weight 0.20",
+                    role_key, resp.id, assessment_id,
+                )
+                role_w = 0.20
             q_w = question.weight or 1.0
             combined = role_w * q_w
 
@@ -304,19 +324,28 @@ class ScoringEngineV2:
             if not question:
                 continue
 
-            resp = self.db.query(ResponseV2).filter(
+            # Deterministic weakest-link trigger: consider every submitted
+            # (non-draft, non-N/A, scored) response to the critical question
+            # and decide on the MINIMUM score. The previous unordered
+            # `.first()` picked an arbitrary respondent and ignored the
+            # draft/score filters. See SCORING_POLICY.md §5.
+            resps = self.db.query(ResponseV2).filter(
                 ResponseV2.assessment_id == assessment_id,
                 ResponseV2.question_id == question.id,
+                ResponseV2.is_draft == False,
                 ResponseV2.is_na == False,
-            ).first()
-            if not resp or resp.numeric_score is None:
+                ResponseV2.numeric_score.isnot(None),
+            ).all()
+            if not resps:
                 continue
+
+            trigger_score = min(r.numeric_score for r in resps)
 
             trigger = False
             if q_code in ("LC.2-01", "AI.1-01", "SG.1-01", "WC.1-01"):
-                trigger = resp.numeric_score == 1
+                trigger = trigger_score == 1
             elif q_code == "WM.3-03":
-                trigger = resp.numeric_score <= 2
+                trigger = trigger_score <= 2
 
             if trigger:
                 # Cap all subdomains in that domain
@@ -332,7 +361,7 @@ class ScoringEngineV2:
                     "domain": rule["domain"],
                     "cap": rule["cap"],
                     "label": rule["label"],
-                    "trigger_score": resp.numeric_score,
+                    "trigger_score": trigger_score,
                 })
         return caps
 
@@ -521,9 +550,12 @@ class ScoringEngineV2:
             ResponseV2.is_na == False,
         ).count()
         # Evidence still missing (awaiting) OR rejected by the AI relevance gate
-        # (e.g. an unrelated file) both leave the claim unsupported.
+        # (e.g. an unrelated file) both leave the claim unsupported. N/A
+        # responses are excluded to match the denominator (SCORING_POLICY.md §7:
+        # fraction of non-N/A responses).
         evidence_blocked = self.db.query(ResponseV2).filter(
             ResponseV2.assessment_id == assessment_id,
+            ResponseV2.is_na == False,
             ResponseV2.evidence_status.in_([
                 EvidenceStatus.PENDING_EVIDENCE, EvidenceStatus.REJECTED,
             ]),

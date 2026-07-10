@@ -21,7 +21,7 @@ This document identifies every structural limitation in RMI v1 that prevents the
 - **Severity:** CRITICAL
 - **Evidence:** `[OBSERVED]` backend/question_bank.py — exactly 16 question dicts in `seed_question_bank()`
 - **Impact:** A 16-question audit cannot differentiate maturity levels within a pillar. ISO/IEC 17021-style audits require 50–100+ evidence points per domain. Current depth is appropriate for a 30-minute QuickScan, not a 3-day deep audit.
-- **Resolution:** → 03-vnext-framework.md, 04-question-bank.json (150+ questions)
+- **Resolution:** → 03-vnext-framework.md, backend/04-question-bank.json (150+ questions)
 - **Risk if unresolved:** Clients dismiss RMI as "just a survey." Consulting competitors (Deloitte, Accenture, SMRP) have deeper instruments.
 
 ---
@@ -131,7 +131,7 @@ This document identifies every structural limitation in RMI v1 that prevents the
 - **Severity:** MEDIUM
 - **Evidence:** `[OBSERVED]` backend/question_bank.py — questions are Python dicts in a seed function, not loaded from a config file or admin UI
 - **Impact:** Adding/modifying questions requires code deployment. No admin UI for question management. Cannot support customer-specific question sets without forking the codebase.
-- **Resolution:** → 04-question-bank.json (JSON-driven catalog), admin UI
+- **Resolution:** → backend/04-question-bank.json (JSON-driven catalog), admin UI
 - **Risk if unresolved:** Every new client customization requires developer involvement.
 
 ---
@@ -170,9 +170,9 @@ This document identifies every structural limitation in RMI v1 that prevents the
 ## 4. Resolution Dependency Chain
 
 ```
-BLOCKER-01 (Questions) ──→ 04-question-bank.json ──→ 06-routing-rules.md
+BLOCKER-01 (Questions) ──→ backend/04-question-bank.json ──→ 06-routing-rules.md
                                                          ↓
-BLOCKER-03 (Industries) ──→ 03-vnext-framework.md ──→ 04-question-bank.json
+BLOCKER-03 (Industries) ──→ 03-vnext-framework.md ──→ backend/04-question-bank.json
                                                          ↓
 BLOCKER-04 (Modes) ──────→ 06-routing-rules.md ──→ 07-scoring-model.md
                                                          ↓

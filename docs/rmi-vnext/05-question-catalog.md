@@ -10,7 +10,7 @@
 
 ## 1. Catalog Overview
 
-The RMI vNext Question Bank (04-question-bank.json) contains **150 questions** organized into 5 domains × 3 subdomains. This document explains the design rationale, usage patterns, and maintenance procedures.
+The RMI vNext Question Bank (`backend/04-question-bank.json`) contains **157 questions** (150 base + 7 OPERATIONS-perspective) organized into 5 domains × 3 subdomains. This document explains the design rationale, usage patterns, and maintenance procedures.
 
 ---
 
