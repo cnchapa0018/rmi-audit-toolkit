@@ -42,10 +42,11 @@ services:
       REPORT_OUTPUT_DIR: /app/reports
       INITIAL_ADMIN_EMAIL: ${INITIAL_ADMIN_EMAIL:-nextbelt@next-belt.com}
       INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-admin123}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
-      SUPABASE_URL: ${SUPABASE_URL:-}
-      SUPABASE_ANON_KEY: ${SUPABASE_ANON_KEY:-}
-      SUPABASE_SERVICE_KEY: ${SUPABASE_SERVICE_KEY:-}
+      # OPENAI_API_KEY / SUPABASE_* deliberately NOT forwarded here: compose
+      # would inject them as set-but-EMPTY env vars whenever the root .env
+      # leaves them blank, and a set env var beats the values in backend/.env
+      # (mounted at /app/.env, which pydantic-settings loads). That silently
+      # disabled the AI evidence gate in dev. Put those secrets in backend/.env.
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/healthz"]

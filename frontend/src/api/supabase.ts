@@ -5,7 +5,6 @@ const anonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
 
 if (!url || !anonKey) {
   // Surfaced loudly in dev; in prod these come from the build env.
-  // eslint-disable-next-line no-console
   console.error('Missing VITE_SUPABASE_URL / VITE_SUPABASE_ANON_KEY');
 }
 

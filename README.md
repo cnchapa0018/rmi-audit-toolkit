@@ -5,16 +5,20 @@ Used by NextBelt consultants to run scored, evidence-backed reliability
 assessments on client sites and produce executive PDF reports.
 
 > **Treat this as a client-facing tool even though it is internal.** It holds
-> assessment data tied to named clients. Follow the security policy in
-> [SECURITY.md](#security) when touching auth, secrets, or uploads.
+> assessment data tied to named clients. Follow the [security
+> policy](#security-policy) below when touching auth, secrets, or uploads.
 
 ## Stack
 
-- **Backend:** FastAPI · SQLAlchemy 2 · Pydantic 2 · bcrypt + JWT
+- **Backend:** FastAPI · SQLAlchemy 2 · Pydantic 2 · Supabase Auth (JWT) + legacy bcrypt fallback
 - **Frontend:** React 18 · TypeScript · Vite · Zustand · Recharts
 - **Database:** PostgreSQL (Railway) · SQLite (local)
-- **Hosting:** Railway (NIXPACKS) — backend via `uvicorn`, frontend via `serve`
-- **Reports:** ReportLab + matplotlib
+- **Hosting:** Railway — backend is a **Dockerfile** service (Playwright/Chromium
+  base image) reached over IPv6-only private networking; frontend is NIXPACKS,
+  served with `serve`. See [Deployment](#deployment).
+- **Reports:** primary renderer is HTML→PDF via headless Chromium
+  (`report_renderer.py`); falls back to ReportLab + matplotlib
+  (`report_generator_v2.py`) if Chromium is unavailable.
 
 ## Architecture
 
@@ -30,9 +34,10 @@ assessments on client sites and produce executive PDF reports.
 ```
 
 The product API lives under **`/api/v2/`** (5-domain × 15-subdomain
-framework). The legacy `/assessments/{id}/finalize`, `/generate-report`,
-`/report/download`, and `/analyze-work-orders` routes still exist for
-compatibility with v1 IDs.
+framework). Finalize and report generation/download
+(`/assessments/{id}/finalize`, `/generate-report`, `/report/download`) stay
+at root rather than under `/api/v2/` for frontend-compatibility reasons, but
+they operate on the same v2 assessment IDs and models.
 
 ## Local setup
 
@@ -69,15 +74,22 @@ UI → http://localhost:3000 (proxies API calls to `http://localhost:8000`).
 
 ## Authentication
 
-- `POST /token` — OAuth2 password flow. Rate-limited per IP+email
-  (`LOGIN_RATE_LIMIT_PER_MIN`, default 10).
-- `GET /users/me` — returns the JWT bearer's user record.
-- `POST /password-reset/request` — issues a 30-minute HMAC-signed reset
-  token. In `ENVIRONMENT=development` the token is returned in the response
-  body; in production it is written to the server log only.
-- `POST /password-reset/confirm` — applies a new password (min 12 chars).
+Primary auth is **Supabase**: the frontend signs users in via Supabase and
+sends the Supabase access token (ES256, signed by the project's current JWT
+key) to the backend, which verifies it against the project's public JWKS —
+no shared secret needed. A first-time Supabase user is auto-provisioned a
+`User` row (role=auditor); access is restricted to `ALLOWED_EMAIL_DOMAIN`
+(defense-in-depth alongside a Supabase signup trigger). Password reset is
+handled entirely by Supabase — the backend no longer exposes
+`/password-reset/*`.
 
-There is no `LOCAL_DEV_MODE`; bcrypt is the only password path.
+- `POST /token` — legacy OAuth2 password flow, kept **test-only**; no
+  frontend caller. Still rate-limited per IP+email (`LOGIN_RATE_LIMIT_PER_MIN`,
+  default 10) and bcrypt-backed.
+- `GET /users/me` — returns the bearer's user record (works with either a
+  Supabase token or a legacy `/token` JWT).
+
+See `backend/auth.py`'s module docstring for the full verification flow.
 
 ## Security policy
 
@@ -91,8 +103,8 @@ There is no `LOCAL_DEV_MODE`; bcrypt is the only password path.
   `MAX_UPLOAD_SIZE` is enforced server-side.
 - **Per-assessment RBAC.** A user can read or modify an assessment iff they
   are an admin, the creator, or an explicit member (`assessment_members`).
-- **Audit log.** Every login, user mutation, password reset, finalize, and
-  scoring call writes to the `audit_log` table.
+- **Audit log.** Every login, user mutation, finalize, and scoring call
+  writes to the `audit_log` table.
 - **No committed secrets.** `supa_vars.json` was removed; `.gitignore`
   excludes any `*vars*.json`, `*secrets*.json`, `*credentials*.json`, and `.env*`.
 
@@ -105,7 +117,11 @@ If you suspect a secret was committed, rotate it immediately:
 
 See [SCORING_POLICY.md](SCORING_POLICY.md) — every cap, threshold, and weight
 is documented there. The implementation is in
-`backend/scoring_engine_v2.py`.
+`backend/scoring_engine_v2.py`. Evidence only lifts the scoring cap after
+**both** a confident `relevant` verdict from the AI relevance gate
+(`backend/ai_scoring.py`) **and** human acceptance (`PATCH
+.../evidence-status`) — this is deliberately fail-closed: an `unclear`
+verdict or an AI-provider outage docks confidence rather than crediting it.
 
 ## Testing
 
@@ -116,12 +132,26 @@ pytest
 
 The suite covers:
 - Login / wrong-password / unknown-user paths (`tests/test_auth_routes.py`)
-- Password reset full flow + token tampering (`tests/test_security_utils.py`,
-  `tests/test_auth_routes.py`)
+- Security helpers — rate limiting, filename sanitization (`tests/test_security_utils.py`)
 - Per-assessment RBAC (`tests/test_rbac.py`)
-- Evidence cap regression (`tests/test_scoring_evidence_cap.py`)
 - SECRET_KEY hardening (`tests/test_secret_check.py`)
 - Upload sanitization, size, extension allowlist (`tests/test_upload_safety.py`)
+- Local storage backend put/stream/parse (`tests/test_storage_local.py`)
+- Alembic migration forward/rollback + `create_all` parity (`tests/test_migrations.py`)
+- Question bank load parity between the seeder and `backend/04-question-bank.json`
+  (`tests/test_question_bank_parity.py`)
+- Mode-based question routing (QuickScan/Standard/DeepDive) (`tests/test_routing_modes.py`)
+- Maintenance–Operations perception-gap alignment (`tests/test_ops_alignment.py`)
+- Scoring engine unit/characterization tests + maturity-band math
+  (`tests/test_scoring_engine_units.py`, `tests/test_scoring_v2_math.py`)
+- Evidence cap regression (`tests/test_scoring_evidence_cap.py`)
+- CMMS metric calculators — percent-vs-fraction regression (`tests/test_cmms_metrics.py`)
+- AI evidence relevance gate: verdict parsing, fail-closed confidence impact
+  (`tests/test_evidence_gate.py`, `tests/test_ai_analyze_evidence.py`)
+- Human evidence-verification endpoint (accept/reject, grading, fail-closed
+  guarantees) (`tests/test_evidence_verification.py`)
+- Report generation smoke test — real non-empty PDF, read-only w.r.t. scores
+  (`tests/test_report_smoke.py`)
 
 CI runs the same set on every push/PR (`.github/workflows/ci.yml`) plus
 `pip-audit`, `npm audit`, and a secret-name scan that fails the build if
@@ -129,9 +159,23 @@ files matching `supa_vars*.json` / `*credentials*.json` are ever tracked.
 
 ## Deployment
 
-- **Backend:** `backend/railway.json` — `uvicorn main:app --host 0.0.0.0 --port $PORT`
-- **Frontend:** `frontend/railway.json` — builds with `tsc && vite build`,
-  serves the static `dist/` with `serve` (NOT `vite preview`).
+- **Backend:** `backend/railway.json` builds a **Dockerfile** service
+  (`builder: "DOCKERFILE"`, `startCommand: "python serve.py"`) FROM the
+  official Playwright Python image, so headless Chromium (the premium
+  HTML→PDF renderer) works reliably in production — Nixpacks' Chromium
+  install doesn't expose the shared libraries Chromium needs. Railway
+  reaches Dockerfile services over **IPv6-only** private networking, so
+  `backend/serve.py` (not plain `uvicorn`) is the entrypoint: it (1) polls
+  the DB with a bounded timeout until reachable, since a naive connect at
+  t=0 can hang past the healthcheck window, (2) runs Alembic migrations
+  synchronously once the DB is confirmed up, and (3) binds a single
+  **dual-stack** socket (`IPV6_V6ONLY` disabled) so the app answers on both
+  IPv6 and IPv4 — `uvicorn --host 0.0.0.0` alone binds only one stack and
+  silently fails Railway's healthcheck with no container logs. **Never
+  revert to a plain `uvicorn main:app --host 0.0.0.0` start command or an
+  unguarded synchronous migrate-then-serve.**
+- **Frontend:** `frontend/railway.json` — NIXPACKS, builds with
+  `tsc && vite build`, serves the static `dist/` with `serve` (NOT `vite preview`).
 
 See [DEPLOYMENT.md](DEPLOYMENT.md) for the full Railway + Supabase setup.
 
@@ -146,8 +190,10 @@ See [DEPLOYMENT.md](DEPLOYMENT.md) for the full Railway + Supabase setup.
 ### Migrations (Alembic)
 
 Schema is owned by Alembic; see [backend/alembic/README.md](backend/alembic/README.md).
-The previous `run_migrations()` shim was removed. On deploy, Railway runs
-`alembic upgrade head` before `uvicorn` (see `backend/railway.json`).
+On deploy, `backend/serve.py` runs `migrate.py` (a self-healing wrapper
+around `alembic upgrade head` — see its docstring) once the database is
+confirmed reachable, before it starts serving (see
+[Deployment](#deployment)).
 
 ```bash
 cd backend
@@ -173,27 +219,30 @@ railway run --service rmi-audit-toolkit-backend alembic stamp ac8ed3c6f884
 
 | Module | Purpose |
 |---|---|
-| `backend/main.py` | App entry, auth, upload download, finalize/report routes |
+| `backend/main.py` | App entry, legacy `/token` auth, upload download, finalize/report routes |
 | `backend/api_v2.py` | v2 product API (`/api/v2/*`) |
-| `backend/auth.py` | JWT decode middleware |
+| `backend/auth.py` | Supabase JWT (JWKS) verification + legacy `/token` HS256 fallback |
 | `backend/config.py` | Settings + production secret check |
-| `backend/security_utils.py` | Upload sanitization, rate limiter, reset tokens |
+| `backend/security_utils.py` | Upload sanitization, rate limiter |
 | `backend/rbac.py` | Per-assessment ownership checks |
 | `backend/audit.py` | Audit log helper |
-| `backend/models.py` | v1 SQLAlchemy models (kept for legacy assessment IDs) |
-| `backend/models_v2.py` | v2 models (domains, subdomains, etc.) |
+| `backend/storage.py` | Local vs Supabase Storage adapter for evidence/CMMS uploads |
+| `backend/serve.py` | Production entrypoint — DB wait, migrate, dual-stack (IPv6+IPv4) uvicorn bind |
+| `backend/models.py` | `User` + `Report` (shared identity + PDF registry) |
+| `backend/models_v2.py` | v2 models (domains, subdomains, assessments, scores, etc.) |
 | `backend/models_extra.py` | `audit_log` + `assessment_members` |
-| `backend/scoring_engine.py` | v1 scoring (legacy reports only) |
-| `backend/scoring_engine_v2.py` | v2 scoring (current product) |
-| `backend/report_generator.py` | v1 PDF generator (legacy IDs) |
-| `backend/report_generator_v2.py` | v2 PDF generator (subdomain-based) |
-| `backend/routing_engine.py` | Question routing by assessment mode |
-| `backend/benchmarking_engine.py` | Percentile benchmarks |
-| `backend/practice_engine.py` | Practice library + recommendations |
-| `backend/observation_module.py` | Field observation persistence |
-| `backend/data_analysis_module.py` | CMMS work-order analysis |
-| `backend/iso14224_module.py` | ISO 14224 hierarchy quality check |
-| `backend/ai_scoring.py` | Optional GPT-4o-mini text-response scoring |
+| `backend/scoring_engine_v2.py` | Maturity scoring — evidence caps, weakest-link rules, confidence bands |
+| `backend/report_generator_v2.py` | ReportLab/matplotlib PDF generator (fallback renderer) |
+| `backend/report_renderer.py` | Primary HTML→PDF renderer (Playwright/Chromium); falls back to `report_generator_v2` on render failure |
+| `backend/routing_engine.py` | Question routing by assessment mode (QuickScan/Standard/DeepDive) + role |
+| `backend/question_bank_v2.py` | Seeds the DB from `backend/04-question-bank.json` |
+| `backend/benchmarking_engine.py` | Percentile ranking + peer-group benchmarking |
+| `backend/practice_engine.py` | Practice library + prioritized improvement recommendations |
+| `backend/cmms_metrics.py` | CMMS metric calculators (reactive ratio, PM compliance, etc.) |
+| `backend/data_analysis_module.py` | CMMS work-order import + analysis |
+| `backend/iso_55001.py` | ISO 55001 clause taxonomy + certification-readiness gap report |
+| `backend/ai_scoring.py` | AI evidence relevance gate (fail-closed) via `reliability_expert.py` persona |
+| `backend/reliability_expert.py` | Senior-CMRP/CRL persona + RMI framework grounding for the AI layer |
 | `frontend/src/App.tsx` | Route table + auth header |
 | `frontend/src/api/client.ts` | Auth + shared HTTP client |
 | `frontend/src/api/clientV2.ts` | v2 API client |

@@ -29,8 +29,8 @@ from config import settings
 logger = logging.getLogger(__name__)
 
 
-SUPABASE_BUCKET = os.environ.get("SUPABASE_BUCKET", "evidence")
-STORAGE_BACKEND = os.environ.get("STORAGE_BACKEND", "local").lower()
+SUPABASE_BUCKET = settings.SUPABASE_BUCKET
+STORAGE_BACKEND = settings.STORAGE_BACKEND.lower()
 
 
 @dataclass

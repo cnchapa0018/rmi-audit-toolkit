@@ -68,10 +68,17 @@ class Settings(BaseSettings):
     BRAND_DARK_HEX: str = "#14302B"      # dark text / footer
     BRAND_ACCENT_HEX: str = "#B8860B"    # secondary accent (callouts)
 
-    # Supabase (kept for forward compatibility; backend does not currently use)
+    # Supabase (auth + optional storage backend)
     SUPABASE_URL: Optional[str] = None
+    # ANON_KEY is never read backend-side, but the field must stay declared:
+    # docker-compose/.env supply it, and this Settings class forbids extra keys.
     SUPABASE_ANON_KEY: Optional[str] = None
     SUPABASE_SERVICE_KEY: Optional[str] = None
+
+    # Storage backend: "local" (writes to UPLOAD_DIR) or "supabase" (private
+    # bucket; requires SUPABASE_URL + SUPABASE_SERVICE_KEY). See storage.py.
+    STORAGE_BACKEND: str = "local"
+    SUPABASE_BUCKET: str = "evidence"
 
     # CORS
     FRONTEND_URL: str = "http://localhost:3000"
@@ -89,9 +96,6 @@ class Settings(BaseSettings):
 
     # Rate limiting
     LOGIN_RATE_LIMIT_PER_MIN: int = 10
-
-    # Password reset
-    PASSWORD_RESET_TOKEN_TTL_MINUTES: int = 30
 
     class Config:
         env_file = ".env"

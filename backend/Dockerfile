@@ -16,11 +16,6 @@ FROM mcr.microsoft.com/playwright/python:v1.47.0-jammy
 
 WORKDIR /app
 
-# python-magic needs libmagic1 (not present in the base image).
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends libmagic1 \
-    && rm -rf /var/lib/apt/lists/*
-
 # Install Python deps first so this layer is cached unless requirements change.
 COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip \

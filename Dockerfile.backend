@@ -8,8 +8,6 @@ FROM python:3.11-slim
 
 # System deps
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    # python-magic backend
-    libmagic1 \
     # psycopg2-binary build (keeps parity with production Postgres)
     libpq-dev \
     gcc \
