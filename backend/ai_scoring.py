@@ -1,14 +1,17 @@
 """
-AI-Assisted Scoring Module
-Uses OpenAI to evaluate text responses, analyze evidence files (images/PDFs),
-and assign numeric maturity scores.
+AI Evidence Analysis Module
+Reviews uploaded evidence files (images/PDFs) against RMI questions using
+OpenAI, acting as the relevance gate for evidence credit. Fail-closed: any
+failure path returns a payload WITHOUT a confident 'relevant' verdict, so the
+caller can never credit evidence on an AI outage.
 """
 from __future__ import annotations
 
 import base64
+import io
 import json
 import logging
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import openai
 
@@ -18,152 +21,42 @@ from reliability_expert import EXPERT_SYSTEM, FRAMEWORK_BRIEF, evidence_examples
 logger = logging.getLogger(__name__)
 
 
+# Keep this in sync with config.settings.ALLOWED_UPLOAD_MIME — the upload
+# allowlist only admits png/jpeg images, so listing webp/gif here would be
+# dead code that can never reach the analyzer.
 IMAGE_MIME_TYPES = {
     "image/png",
     "image/jpeg",
     "image/jpg",
-    "image/webp",
-    "image/gif",
 }
 PDF_MIME_TYPES = {"application/pdf"}
+
+# Image preparation limits (see _prepare_image)
+_MAX_IMAGE_BYTES = 2 * 1024 * 1024        # send unchanged at or below this
+_MAX_IMAGE_DIM = 2048                     # longest side, px
+_FALLBACK_MAX_BYTES = 15 * 1024 * 1024    # absolute cap when Pillow can't process
 
 
 class AIScoringEngine:
     """
-    Evaluates narrative text responses using OpenAI API
-    Returns 1-5 scores with rationale based on RMI maturity criteria
+    Evidence relevance gate + suggested-score analysis.
+
+    An OpenAI-backed reviewer (senior reliability-consultant persona from
+    reliability_expert.py) decides whether an uploaded file is genuine,
+    relevant evidence for a question and, if so, suggests a maturity score.
+    All API calls go through a client configured with a bounded timeout and a
+    single retry so a hung provider cannot stall the request thread.
     """
-    
+
     def __init__(self):
         if not settings.OPENAI_API_KEY:
             raise ValueError("OPENAI_API_KEY not configured")
-        openai.api_key = settings.OPENAI_API_KEY
-    
-    def score_text_response(
-        self, 
-        question_text: str, 
-        response_text: str,
-        question_type: str = "LIKERT"
-    ) -> Dict[str, any]:
-        """
-        Score a text response using AI
-        
-        Args:
-            question_text: The assessment question
-            response_text: The user's narrative answer
-            question_type: Type of question (LIKERT, BINARY, etc.)
-        
-        Returns:
-            {
-                "numeric_score": float (1-5),
-                "rationale": str,
-                "confidence": str (HIGH, MEDIUM, LOW),
-                "key_findings": list[str]
-            }
-        """
-        if question_type == "BINARY":
-            # Binary questions get simple yes/no scoring
-            return self._score_binary(response_text)
-        
-        # LIKERT questions use full maturity assessment
-        return self._score_likert(question_text, response_text)
-    
-    def _score_binary(self, response_text: str) -> Dict:
-        """Simple binary scoring - look for yes/no indicators"""
-        response_lower = response_text.lower()
-        
-        # Check for positive indicators
-        positive_words = ["yes", "implemented", "exists", "established", "in place", "documented"]
-        negative_words = ["no", "not implemented", "does not exist", "lacking", "absent", "informal"]
-        
-        positive_count = sum(1 for word in positive_words if word in response_lower)
-        negative_count = sum(1 for word in negative_words if word in response_lower)
-        
-        if positive_count > negative_count:
-            return {
-                "numeric_score": 5.0,
-                "rationale": "Response indicates positive/yes answer",
-                "confidence": "HIGH",
-                "key_findings": ["Positive indicators found in response"]
-            }
-        else:
-            return {
-                "numeric_score": 1.0,
-                "rationale": "Response indicates negative/no answer",
-                "confidence": "HIGH",
-                "key_findings": ["Negative indicators found in response"]
-            }
-    
-    def _score_likert(self, question_text: str, response_text: str) -> Dict:
-        """
-        Use OpenAI to score narrative response on 1-5 maturity scale
-        """
-        
-        prompt = f"""You are an expert RMI (Reliability, Maintainability, Inspectability) auditor. 
-Evaluate the following response and assign a maturity score from 1 to 5 based on these criteria:
+        self._client = openai.OpenAI(
+            api_key=settings.OPENAI_API_KEY,
+            timeout=60.0,
+            max_retries=1,
+        )
 
-**Maturity Scale:**
-1 = Ad Hoc / Non-existent: No formal processes, reactive only, no documentation
-2 = Initial / Developing: Some informal processes, inconsistent application, minimal documentation
-3 = Defined / Managed: Documented processes, somewhat standardized, moderate consistency
-4 = Optimized / Proactive: Well-documented, standardized, data-driven, continuous improvement
-5 = World Class / Excellence: Best-in-class, fully integrated, predictive, benchmark performance
-
-**Question:** {question_text}
-
-**Response:** {response_text}
-
-Analyze this response and provide:
-1. A numeric score (1-5, use decimals like 2.5 or 3.5 for nuanced assessment)
-2. A brief rationale (2-3 sentences)
-3. Confidence level (HIGH, MEDIUM, or LOW)
-4. 2-3 key findings or evidence points from the response
-
-Format your response EXACTLY as JSON:
-{{
-    "numeric_score": <number>,
-    "rationale": "<string>",
-    "confidence": "<HIGH|MEDIUM|LOW>",
-    "key_findings": ["<finding1>", "<finding2>", "<finding3>"]
-}}
-"""
-        
-        try:
-            response = openai.chat.completions.create(
-                model="gpt-4o-mini",  # Fast and cost-effective
-                messages=[
-                    {"role": "system", "content": EXPERT_SYSTEM + " Respond ONLY with valid JSON."},
-                    {"role": "user", "content": prompt},
-                ],
-                temperature=0.3,  # Lower temperature for more consistent scoring
-                max_tokens=500,
-                response_format={"type": "json_object"}  # Ensures JSON output
-            )
-            
-            import json
-            result = json.loads(response.choices[0].message.content)
-            
-            # Validate and normalize score
-            score = float(result.get("numeric_score", 3.0))
-            score = max(1.0, min(5.0, score))  # Clamp to 1-5 range
-            
-            return {
-                "numeric_score": round(score, 1),
-                "rationale": result.get("rationale", "AI evaluation completed"),
-                "confidence": result.get("confidence", "MEDIUM").upper(),
-                "key_findings": result.get("key_findings", [])
-            }
-            
-        except Exception as e:
-            # Fallback: return neutral score if AI fails
-            print(f"AI scoring error: {str(e)}")
-            return {
-                "numeric_score": 3.0,
-                "rationale": f"AI scoring unavailable - manual review recommended. Error: {str(e)[:100]}",
-                "confidence": "LOW",
-                "key_findings": ["AI evaluation failed - requires manual assessment"]
-            }
-    
     def analyze_evidence(
         self,
         question_text: str,
@@ -177,7 +70,7 @@ Format your response EXACTLY as JSON:
         """
         Analyze an uploaded evidence file against an RMI question.
 
-        - Images: sent to GPT-4o vision.
+        - Images: downscaled/re-encoded if oversized, then sent to GPT-4o vision.
         - PDFs: best-effort text extraction (pypdf if available), then scored
           as text. If text extraction fails, returns a manual-review flag.
         - Anything else: manual review.
@@ -189,7 +82,14 @@ Format your response EXACTLY as JSON:
                 "confidence": "HIGH" | "MEDIUM" | "LOW",
                 "key_findings": [str, ...],
                 "analyzed_kind": "image" | "pdf" | "unsupported",
+                # present when the model returned a gate decision:
+                "verdict": "relevant" | "irrelevant" | "unclear",
+                "is_evidence": bool,
+                "reason": str,
             }
+
+        Payloads without a "verdict" key are treated as 'unclear' by callers
+        (api_v2._status_for_verdict), which does NOT credit the evidence.
         """
         if not file_bytes or not mime_type:
             return {
@@ -274,7 +174,6 @@ Format your response EXACTLY as JSON:
                 logger.info("No PDF text extractor (pypdf / PyPDF2) installed.")
                 return None
 
-        import io
         try:
             reader = PdfReader(io.BytesIO(file_bytes))
             chunks = []
@@ -289,6 +188,48 @@ Format your response EXACTLY as JSON:
             logger.warning("PDF extraction failed: %s", exc)
             return None
 
+    @staticmethod
+    def _prepare_image(file_bytes: bytes, mime: str) -> Optional[Tuple[bytes, str]]:
+        """Bound the payload we base64 into the vision request.
+
+        - Small images (<= 2MB AND longest side <= 2048px) pass through unchanged.
+        - Anything larger is thumbnailed to 2048px, converted to RGB, and
+          re-encoded as JPEG q85.
+        - If Pillow cannot process the bytes at all, the original is sent only
+          if it is <= 15MB; otherwise returns None so the caller emits a
+          manual-review payload (no verdict → 'unclear' → not credited).
+        """
+        try:
+            from PIL import Image
+
+            img = Image.open(io.BytesIO(file_bytes))
+            width, height = img.size
+            if len(file_bytes) <= _MAX_IMAGE_BYTES and max(width, height) <= _MAX_IMAGE_DIM:
+                return file_bytes, mime
+
+            img.thumbnail((_MAX_IMAGE_DIM, _MAX_IMAGE_DIM))
+            if img.mode in ("RGBA", "LA") or (
+                img.mode == "P" and "transparency" in img.info
+            ):
+                # Composite transparency over WHITE before JPEG. A bare
+                # convert("RGB") composites over black, which can render
+                # transparent-background screenshots (dark text on nothing)
+                # illegible to the vision model.
+                rgba = img.convert("RGBA")
+                background = Image.new("RGB", rgba.size, (255, 255, 255))
+                background.paste(rgba, mask=rgba.getchannel("A"))
+                img = background
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            buf = io.BytesIO()
+            img.save(buf, format="JPEG", quality=85)
+            return buf.getvalue(), "image/jpeg"
+        except Exception as exc:
+            logger.warning("Image preparation failed (%s); falling back.", exc)
+            if len(file_bytes) <= _FALLBACK_MAX_BYTES:
+                return file_bytes, mime
+            return None
+
     def _analyze_image_evidence(
         self,
         *,
@@ -299,6 +240,21 @@ Format your response EXACTLY as JSON:
         file_bytes: bytes,
         mime: str,
     ) -> Dict[str, Any]:
+        prepared = self._prepare_image(file_bytes, mime)
+        if prepared is None:
+            # No verdict key → caller treats as 'unclear' → evidence NOT credited.
+            return {
+                "numeric_score": None,
+                "observations": (
+                    "Image is too large or corrupt for AI analysis. "
+                    "Manual review required."
+                ),
+                "confidence": "LOW",
+                "key_findings": [],
+                "analyzed_kind": "image",
+            }
+        file_bytes, mime = prepared
+
         b64 = base64.b64encode(file_bytes).decode("ascii")
         data_url = f"data:{mime};base64,{b64}"
 
@@ -325,7 +281,7 @@ Format your response EXACTLY as JSON:
         )
 
         try:
-            response = openai.chat.completions.create(
+            response = self._client.chat.completions.create(
                 model="gpt-4o",
                 messages=[
                     {"role": "system", "content": EXPERT_SYSTEM + " Respond ONLY with valid JSON."},
@@ -341,12 +297,15 @@ Format your response EXACTLY as JSON:
                 max_tokens=600,
                 response_format={"type": "json_object"},
             )
-            payload = json.loads(response.choices[0].message.content)
+            # Empty content normalizes to an 'unclear' verdict (fail-closed).
+            payload = json.loads(response.choices[0].message.content or "{}")
         except Exception as exc:
             logger.warning("AI image evidence analysis failed: %s", exc)
             return {
                 "numeric_score": None,
-                "observations": f"AI analysis failed: {str(exc)[:160]}",
+                # Client-facing field: keep provider error detail (which can
+                # echo request metadata, e.g. a masked API key) in logs only.
+                "observations": "AI analysis failed — not counted; retry with Analyze or verify manually.",
                 "confidence": "LOW",
                 "key_findings": [],
                 "analyzed_kind": "image",
@@ -385,7 +344,7 @@ Format your response EXACTLY as JSON:
         )
 
         try:
-            response = openai.chat.completions.create(
+            response = self._client.chat.completions.create(
                 model="gpt-4o-mini",
                 messages=[
                     {"role": "system", "content": EXPERT_SYSTEM + " Respond ONLY with valid JSON."},
@@ -395,12 +354,14 @@ Format your response EXACTLY as JSON:
                 max_tokens=600,
                 response_format={"type": "json_object"},
             )
-            payload = json.loads(response.choices[0].message.content)
+            # Empty content normalizes to an 'unclear' verdict (fail-closed).
+            payload = json.loads(response.choices[0].message.content or "{}")
         except Exception as exc:
             logger.warning("AI text evidence analysis failed: %s", exc)
             return {
                 "numeric_score": None,
-                "observations": f"AI analysis failed: {str(exc)[:160]}",
+                # Client-facing field: provider error detail stays in logs only.
+                "observations": "AI analysis failed — not counted; retry with Analyze or verify manually.",
                 "confidence": "LOW",
                 "key_findings": [],
                 "analyzed_kind": analyzed_kind,
@@ -447,51 +408,3 @@ Format your response EXACTLY as JSON:
             "verdict": verdict,
             "reason": str(payload.get("reason") or payload.get("observations") or "").strip(),
         }
-
-    def analyze_all_responses(self, responses: list[Dict]) -> Dict:
-        """
-        Analyze multiple responses for a pillar/assessment
-        Returns summary insights and patterns
-        """
-        if not responses:
-            return {"summary": "No responses to analyze"}
-        
-        response_texts = [r.get("response_value", "") for r in responses if r.get("response_value")]
-        
-        if not response_texts:
-            return {"summary": "No text responses found"}
-        
-        combined_text = "\n\n".join([f"Response {i+1}: {txt[:500]}" for i, txt in enumerate(response_texts)])
-        
-        prompt = f"""Analyze these RMI audit responses and provide:
-1. Overall maturity trend (improving, stable, declining)
-2. Top 3 strengths identified
-3. Top 3 gaps or weaknesses
-4. Key recommendation for improvement
-
-Responses:
-{combined_text}
-
-Provide a concise executive summary (max 200 words)."""
-
-        try:
-            response = openai.chat.completions.create(
-                model="gpt-4o-mini",
-                messages=[
-                    {"role": "system", "content": "You are an RMI audit expert providing executive insights."},
-                    {"role": "user", "content": prompt}
-                ],
-                temperature=0.5,
-                max_tokens=400
-            )
-            
-            return {
-                "summary": response.choices[0].message.content,
-                "response_count": len(response_texts)
-            }
-            
-        except Exception as e:
-            return {
-                "summary": f"AI analysis unavailable: {str(e)}",
-                "response_count": len(response_texts)
-            }

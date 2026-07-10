@@ -7,7 +7,7 @@ import logging
 import os
 import tempfile
 from datetime import datetime, date
-from typing import List, Optional
+from typing import Optional
 import json
 
 from fastapi import (
@@ -25,10 +25,9 @@ from database import get_db
 from models import User
 from models_v2 import (
     AssessmentV2, ResponseV2, QuestionV2, SubdomainScore,
-    Domain, Subdomain, Practice, BenchmarkMetadata, CalibrationExercise,
+    Domain, Subdomain,
     CMMSUploadV2,
     AssessmentMode, IndustryModule, EvidenceStatus, TargetRoleV2,
-    DomainType, SubdomainType,
 )
 from rbac import filter_v2_visible, get_v2_assessment_or_403
 from scoring_engine_v2 import ScoringEngineV2
@@ -91,8 +90,11 @@ class QuestionResponseCreate(BaseModel):
     notes: Optional[str] = None
 
 
-class BulkResponseCreate(BaseModel):
-    responses: List[QuestionResponseCreate]
+class EvidenceStatusUpdate(BaseModel):
+    """Body for the human evidence-verification endpoint."""
+    status: str
+    evidence_grade: Optional[str] = None
+    note: Optional[str] = None
 
 
 class ModeUpgrade(BaseModel):
@@ -343,10 +345,20 @@ def get_responses(assessment_id: int, db: Session = Depends(get_db), current_use
 
 
 def _upsert_response(db: Session, assessment_id: int, data: QuestionResponseCreate) -> ResponseV2:
-    """Upsert a single response WITHOUT committing.
+    """Upsert a single response WITHOUT committing (caller owns the transaction).
 
-    Shared by the single and bulk endpoints so a batch is one transaction.
     Raises HTTPException(404) if the question is unknown.
+
+    SECURITY: the client-supplied `evidence_status` and `evidence_grade`
+    fields are accepted for wire compatibility but IGNORED. Evidence status is
+    derived server-side (upload gate + the verify endpoint own it) and the
+    grade is owned solely by PATCH .../evidence-status — otherwise a raw POST
+    could self-mark evidence "accepted" and lift the scoring cap with no file
+    or review on record (fail-open bypass). Lifecycle states are preserved on
+    re-save, with one fail-closed exception: an ACCEPTED row whose score is
+    re-saved strictly HIGHER than the reviewed claim is demoted to
+    PENDING_VERIFICATION (grade cleared) — the acceptance vouched for the old
+    claim, not the new, higher one.
     """
     question = db.query(QuestionV2).filter(QuestionV2.id == data.question_id).first()
     if not question:
@@ -359,40 +371,44 @@ def _upsert_response(db: Session, assessment_id: int, data: QuestionResponseCrea
         except ValueError:
             pass
 
-    explicit_status: Optional[EvidenceStatus] = None
-    if data.evidence_status:
-        try:
-            explicit_status = EvidenceStatus(data.evidence_status)
-        except ValueError:
-            explicit_status = None
-
     existing = db.query(ResponseV2).filter(
         ResponseV2.assessment_id == assessment_id,
         ResponseV2.question_id == data.question_id,
         ResponseV2.respondent_role == role_enum,
     ).first()
 
-    # Determine the right evidence_status for this response.
-    #
-    # The frontend ships "not_required" by default for every save, which is
-    # only correct when the question doesn't require evidence. For questions
-    # that DO require evidence we need to reflect reality:
-    #   - file already on the row + previously ACCEPTED → keep ACCEPTED
-    #   - file already on the row (PENDING_VERIFICATION) → keep that
-    #   - no file → PENDING_EVIDENCE (so confidence is correctly docked)
-    has_evidence_file = bool(existing and existing.evidence_file_path)
+    # Derive evidence_status server-side (never trust the payload):
+    #   - question doesn't require evidence → NOT_REQUIRED
+    #   - row already in a real evidence lifecycle state → preserve it
+    #     unchanged (re-saving an answer must not launder REJECTED into
+    #     PENDING_VERIFICATION, nor drop a human ACCEPTED)
+    #   - EXCEPT: an ACCEPTED row re-saved with a strictly HIGHER score is
+    #     demoted to PENDING_VERIFICATION and its grade cleared (FAIL-CLOSED:
+    #     the reviewer accepted evidence for the *old* claim; a member must
+    #     not accept a "3", then re-save a "5" and keep the lifted cap
+    #     without re-review). Equal-or-lower re-saves keep ACCEPTED —
+    #     lowering a claim is fail-safe.
+    #   - otherwise → PENDING_EVIDENCE (confidence correctly docked)
     prior_status = existing.evidence_status if existing else None
-
-    if explicit_status is not None and explicit_status != EvidenceStatus.NOT_REQUIRED:
-        evidence_enum = explicit_status
-    elif not question.evidence_required:
+    demote_accepted = False
+    if not question.evidence_required:
         evidence_enum = EvidenceStatus.NOT_REQUIRED
-    elif has_evidence_file:
-        evidence_enum = (
-            prior_status
-            if prior_status in (EvidenceStatus.ACCEPTED, EvidenceStatus.PENDING_VERIFICATION)
-            else EvidenceStatus.PENDING_VERIFICATION
+    elif prior_status == EvidenceStatus.ACCEPTED:
+        prior_score = existing.numeric_score
+        claim_raised = data.numeric_score is not None and (
+            prior_score is None or data.numeric_score > prior_score
         )
+        if claim_raised:
+            demote_accepted = True
+            evidence_enum = EvidenceStatus.PENDING_VERIFICATION
+        else:
+            evidence_enum = prior_status
+    elif prior_status in (
+        EvidenceStatus.PENDING_VERIFICATION,
+        EvidenceStatus.REJECTED,
+        EvidenceStatus.PENDING_EVIDENCE,
+    ):
+        evidence_enum = prior_status
     else:
         evidence_enum = EvidenceStatus.PENDING_EVIDENCE
 
@@ -402,7 +418,11 @@ def _upsert_response(db: Session, assessment_id: int, data: QuestionResponseCrea
         existing.is_na = data.is_na
         existing.is_draft = data.is_draft
         existing.evidence_status = evidence_enum
-        existing.evidence_grade = data.evidence_grade
+        if demote_accepted:
+            # Re-verification cycle: the grade belonged to the old, lower claim.
+            existing.evidence_grade = None
+        # Otherwise evidence_grade is deliberately untouched — owned by the
+        # verify endpoint.
         existing.evidence_notes = data.notes
         existing.answered_at = datetime.utcnow()
         return existing
@@ -416,7 +436,6 @@ def _upsert_response(db: Session, assessment_id: int, data: QuestionResponseCrea
         is_na=data.is_na,
         is_draft=data.is_draft,
         evidence_status=evidence_enum,
-        evidence_grade=data.evidence_grade,
         evidence_notes=data.notes,
     )
     db.add(response)
@@ -449,30 +468,6 @@ def submit_response(
         "evidence_status": response.evidence_status.value if response.evidence_status else None,
         "is_draft": response.is_draft,
     }
-
-
-@router.post("/assessments/{assessment_id}/responses/bulk")
-def submit_responses_bulk(
-    assessment_id: int,
-    data: BulkResponseCreate,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Submit multiple responses at once — one transaction for the whole batch."""
-    assessment = get_v2_assessment_or_403(db, assessment_id, current_user)
-    if getattr(assessment, "finalized_at", None) is not None:
-        raise HTTPException(403, "Assessment is finalized; responses cannot be modified.")
-
-    results = []
-    for resp in data.responses:
-        try:
-            _upsert_response(db, assessment_id, resp)
-            results.append({"question_id": resp.question_id, "status": "ok"})
-        except HTTPException as e:
-            results.append({"question_id": resp.question_id, "status": "error", "detail": e.detail})
-
-    db.commit()
-    return {"submitted": len(results), "results": results}
 
 
 # ═══════════════════════════════════════════
@@ -537,24 +532,6 @@ def benchmark_assessment(assessment_id: int, db: Session = Depends(get_db), curr
         raise HTTPException(400, str(e))
 
 
-@router.get("/benchmarks/industry/{industry}")
-def get_industry_stats(industry: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """Get aggregated industry benchmarks."""
-    engine = BenchmarkingEngine(db)
-    return engine.get_industry_stats(industry)
-
-
-@router.post("/benchmarks/portfolio")
-def portfolio_benchmark(
-    site_names: List[str],
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """Multi-site portfolio benchmarking."""
-    engine = BenchmarkingEngine(db)
-    return engine.portfolio_benchmark(site_names)
-
-
 # ═══════════════════════════════════════════
 #  Practice Library
 # ═══════════════════════════════════════════
@@ -573,93 +550,6 @@ def get_recommendations(
         return engine.get_recommendations(assessment_id, top_n)
     except ValueError as e:
         raise HTTPException(400, str(e))
-
-
-@router.get("/practices/{practice_id}")
-def get_practice(practice_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """Get detailed practice information."""
-    engine = PracticeEngine(db)
-    result = engine.get_practice_detail(practice_id)
-    if not result:
-        raise HTTPException(404, "Practice not found")
-    return result
-
-
-@router.get("/practices/subdomain/{subdomain_code}")
-def get_subdomain_practices(subdomain_code: str, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """Get all practices for a subdomain."""
-    engine = PracticeEngine(db)
-    return engine.get_subdomain_practices(subdomain_code)
-
-
-# ═══════════════════════════════════════════
-#  Questions (direct access)
-# ═══════════════════════════════════════════
-
-@router.get("/questions")
-def list_all_questions(
-    subdomain: Optional[str] = None,
-    mode: Optional[str] = None,
-    db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
-):
-    """List all questions, optionally filtered."""
-    query = db.query(QuestionV2).filter(QuestionV2.is_active == True)
-
-    if subdomain:
-        sd = db.query(Subdomain).filter(Subdomain.code == subdomain).first()
-        if sd:
-            query = query.filter(QuestionV2.subdomain_id == sd.id)
-
-    if mode:
-        query = query.filter(QuestionV2.assessment_modes.contains(mode))
-
-    questions = query.order_by(QuestionV2.question_code).all()
-
-    sd_map = {sd.id: sd for sd in db.query(Subdomain).all()}
-    return {
-        "questions": [
-            {
-                "id": q.id,
-                "code": q.question_code,
-                "text": q.question_text,
-                "type": q.question_type,
-                "subdomain": sd_map[q.subdomain_id].code if q.subdomain_id in sd_map else None,
-                "target_role": q.target_role.value if q.target_role else None,
-                "weight": q.weight,
-                "is_critical": q.is_critical,
-                "evidence_required": q.evidence_required,
-            }
-            for q in questions
-        ],
-        "total": len(questions),
-    }
-
-
-# ═══════════════════════════════════════════
-#  Calibration
-# ═══════════════════════════════════════════
-
-@router.get("/questions/{question_id}/calibration")
-def get_calibration_anchor(question_id: int, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    """Get the calibration anchor for a question."""
-    q = db.query(QuestionV2).filter(QuestionV2.id == question_id).first()
-    if not q:
-        raise HTTPException(404, "Question not found")
-
-    rubric = q.scoring_rubric
-    if isinstance(rubric, str):
-        try:
-            rubric = json.loads(rubric)
-        except (json.JSONDecodeError, TypeError):
-            rubric = {}
-
-    return {
-        "question_code": q.question_code,
-        "calibration_anchor": q.calibration_anchor,
-        "scoring_rubric": rubric,
-        "iso_55001_clause": q.iso_55001_clause,
-    }
 
 
 # ═══════════════════════════════════════════
@@ -708,8 +598,8 @@ def _run_evidence_gate(question, file_bytes: bytes, mime: Optional[str],
     """Review an uploaded evidence file with the AI relevance gate.
 
     Returns the analyze_evidence payload (verdict / is_evidence / reason / score).
-    Fail-open: any error (AI not configured, network, parse) yields an 'unclear'
-    verdict so a legitimate upload is never blocked by an AI outage.
+    Never blocks the upload on AI failure; the verdict falls back to 'unclear',
+    which is NOT credited (fail-closed on scoring credit).
     """
     try:
         from ai_scoring import AIScoringEngine
@@ -768,7 +658,9 @@ async def upload_evidence(
     # ── AI relevance gate ──────────────────────────────────────────────
     # An LLM reviews the file so an unrelated image (e.g. a selfie) can't be
     # passed off as evidence to remove the confidence penalty. Runs off the
-    # event loop; fail-open when the AI is unavailable or genuinely unsure.
+    # event loop. The upload itself always succeeds even if the AI is down or
+    # unsure — but credit stays fail-closed: those cases map to 'unclear' →
+    # PENDING_EVIDENCE via _status_for_verdict (never credited).
     question = db.query(QuestionV2).filter(QuestionV2.id == question_id).first()
     gate = await run_in_threadpool(
         _run_evidence_gate, question, raw, response.evidence_mime, file.filename
@@ -782,6 +674,9 @@ async def upload_evidence(
     response.evidence_status = _status_for_verdict(
         verdict, bool(question and question.evidence_required)
     )
+    # A new file starts a new verification cycle — any prior human-assigned
+    # grade applied to the old file no longer holds.
+    response.evidence_grade = None
 
     db.commit()
     db.refresh(response)
@@ -807,6 +702,7 @@ async def upload_evidence(
         "ai_reason": response.ai_observations,
         "ai_suggested_score": response.ai_suggested_score,
         "ai_confidence": response.ai_confidence,
+        "key_findings": gate.get("key_findings") or [],
         "accepted": verdict != "irrelevant",
     }
 
@@ -877,6 +773,8 @@ def delete_evidence(
         response.evidence_status = EvidenceStatus.PENDING_EVIDENCE
     else:
         response.evidence_status = EvidenceStatus.NOT_REQUIRED
+    # No file → no verified evidence → no grade.
+    response.evidence_grade = None
 
     db.commit()
 
@@ -892,6 +790,12 @@ def analyze_evidence(
 ):
     """Run the AI evidence analyzer against the uploaded file."""
     from config import settings
+
+    # Same finalized guard as its siblings (upload/delete/verify): analysis
+    # mutates evidence_status, so a finalized assessment must reject it.
+    assessment = get_v2_assessment_or_403(db, assessment_id, current_user)
+    if getattr(assessment, "finalized_at", None) is not None:
+        raise HTTPException(403, "Assessment is finalized; evidence cannot be modified.")
 
     if not settings.OPENAI_API_KEY:
         raise HTTPException(503, "AI analysis unavailable — OPENAI_API_KEY is not configured.")
@@ -936,8 +840,20 @@ def analyze_evidence(
     response.ai_analyzed_at = datetime.utcnow()
     # Re-running the expert review re-applies the verdict, so a previously
     # 'unclear' (uncredited) file can be credited once verified relevant — and
-    # junk that slipped through is rejected.
-    response.evidence_status = _status_for_verdict(verdict, bool(question.evidence_required))
+    # junk that slipped through is rejected. One exception: a human-ACCEPTED
+    # row is only demoted when the re-run says the file is outright
+    # 'irrelevant' (→ REJECTED); a 'relevant' or 'unclear' re-run must not
+    # silently overturn a human acceptance.
+    new_status = _status_for_verdict(verdict, bool(question.evidence_required))
+    if (
+        response.evidence_status == EvidenceStatus.ACCEPTED
+        and new_status != EvidenceStatus.REJECTED
+    ):
+        pass  # keep human acceptance (and its grade)
+    else:
+        response.evidence_status = new_status
+        if new_status != EvidenceStatus.ACCEPTED:
+            response.evidence_grade = None
     db.commit()
 
     audit.record(
@@ -965,6 +881,131 @@ def analyze_evidence(
         "ai_verdict": verdict,
         "accepted": verdict != "irrelevant",
         "evidence_status": response.evidence_status.value if response.evidence_status else None,
+        "evidence_grade": response.evidence_grade,
+    }
+
+
+@router.patch("/assessments/{assessment_id}/responses/{question_id}/evidence-status")
+def update_evidence_status(
+    assessment_id: int,
+    question_id: int,
+    data: EvidenceStatusUpdate,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Human verification step for uploaded evidence.
+
+    The ONLY writer of EvidenceStatus.ACCEPTED (which lifts the 3.0 scoring
+    cap) and of evidence_grade. Any assessment member may verify — a product
+    decision; the audit log records who did it.
+
+    Fail-closed invariants:
+      - acceptance always requires an evidence file on record;
+      - overriding a prior rejection requires an explanatory note;
+      - revoking acceptance clears the grade.
+    """
+    assessment = get_v2_assessment_or_403(db, assessment_id, current_user)
+    if getattr(assessment, "finalized_at", None) is not None:
+        raise HTTPException(403, "Assessment is finalized; evidence cannot be modified.")
+
+    response = _get_response_or_404(db, assessment_id, question_id, current_user)
+
+    question = db.query(QuestionV2).filter(QuestionV2.id == question_id).first()
+    if not question:
+        raise HTTPException(404, "Question not found")
+    if not question.evidence_required:
+        raise HTTPException(409, "This question does not require evidence; there is nothing to verify.")
+
+    # ── Input validation (422) ──
+    _status_422 = HTTPException(
+        422, "status must be one of: accepted, rejected, pending_verification"
+    )
+    try:
+        target = EvidenceStatus(str(data.status or "").strip().lower())
+    except ValueError:
+        raise _status_422
+    if target not in (
+        EvidenceStatus.ACCEPTED,
+        EvidenceStatus.REJECTED,
+        EvidenceStatus.PENDING_VERIFICATION,
+    ):
+        raise _status_422
+
+    grade: Optional[str] = None
+    if data.evidence_grade is not None:
+        grade = str(data.evidence_grade).strip().upper()
+        if grade not in {"A", "B", "C", "D"}:
+            raise HTTPException(422, "evidence_grade must be one of: A, B, C, D")
+
+    note = (data.note or "").strip() or None
+
+    current = response.evidence_status or EvidenceStatus.PENDING_EVIDENCE
+    has_file = bool(response.evidence_file_path)
+
+    # ── State machine (409 on illegal transitions) ──
+    if target == current:
+        # accepted→accepted / rejected→rejected / pv→pv are 200 no-ops.
+        return {
+            "question_id": question_id,
+            "evidence_status": current.value,
+            "evidence_grade": response.evidence_grade,
+        }
+
+    if current == EvidenceStatus.NOT_REQUIRED:
+        raise HTTPException(
+            409, "This response has no evidence lifecycle (status not_required)."
+        )
+
+    # FAIL-CLOSED: no file, no credit — regardless of the current state.
+    if target == EvidenceStatus.ACCEPTED and not has_file:
+        raise HTTPException(
+            409, "Cannot accept evidence: no evidence file is on record for this response."
+        )
+
+    if current == EvidenceStatus.PENDING_EVIDENCE and not has_file:
+        raise HTTPException(
+            409, "Upload an evidence file before changing its verification status."
+        )
+
+    if (
+        current == EvidenceStatus.REJECTED
+        and target == EvidenceStatus.ACCEPTED
+        and not note
+    ):
+        raise HTTPException(
+            409, "Overriding a rejection requires a note explaining the decision."
+        )
+
+    from_status = current.value
+    response.evidence_status = target
+    if target == EvidenceStatus.ACCEPTED:
+        response.evidence_grade = grade or "A"
+    else:
+        # rejected / pending_verification (incl. revoking acceptance): no grade.
+        response.evidence_grade = None
+    db.commit()
+    db.refresh(response)
+
+    audit.record(
+        db,
+        action="response.evidence.verify",
+        actor_id=int(current_user.id),
+        actor_email=str(current_user.email),
+        target_type="response_v2",
+        target_id=response.id,
+        details={
+            "question_id": question_id,
+            "from_status": from_status,
+            "to_status": target.value,
+            "grade": response.evidence_grade,
+            "note": note,
+        },
+    )
+
+    return {
+        "question_id": question_id,
+        "evidence_status": target.value,
+        "evidence_grade": response.evidence_grade,
     }
 
 
