@@ -29,7 +29,6 @@ reportlab==4.0.7
 matplotlib==3.8.2
 # File Handling
 pillow==10.1.0
-python-magic==0.4.27
 pypdf==4.3.1
 # AI / LLM (required by ai_scoring.py)
 openai==1.6.1

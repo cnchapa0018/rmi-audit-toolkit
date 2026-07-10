@@ -60,15 +60,3 @@ class AssessmentMember(Base):
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     role = Column(String(32), nullable=False, default="contributor")
     added_at = Column(DateTime, default=datetime.utcnow, nullable=False)
-
-
-class PasswordResetTokenUsage(Base):
-    """Records that a particular reset token has already been consumed, so a
-    leaked token cannot be replayed within its TTL.
-    """
-
-    __tablename__ = "password_reset_used"
-
-    id = Column(Integer, primary_key=True, index=True)
-    token_hash = Column(String(128), unique=True, nullable=False, index=True)
-    used_at = Column(DateTime, default=datetime.utcnow, nullable=False)

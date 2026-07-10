@@ -8,7 +8,6 @@ Layered:
     /assessments/*        -- v1 routes still consumed by the UI (finalize,
                              generate-report, report download, CMMS analyze)
     /api/v2/*             -- v2 router (current product)
-    /password-reset/*     -- token-based password reset flow
     /uploads/{path}       -- authenticated download of stored evidence
 """
 from __future__ import annotations
@@ -36,21 +35,18 @@ from sqlalchemy.orm import Session
 
 import audit
 import models_v2  # noqa: F401  -- register v2 tables with Base.metadata
-import models_extra  # noqa: F401 -- register audit_log + assessment_members + reset-token usage
+import models_extra  # noqa: F401 -- register audit_log + assessment_members
 from api_v2 import router as v2_router
 from auth import get_current_user, oauth2_scheme  # noqa: F401 (oauth2_scheme reused indirectly)
 from config import assert_production_secrets, settings
 from database import engine, get_db, init_db
 from models import Report, User
-from models_extra import AuditLog, PasswordResetTokenUsage
+from models_extra import AuditLog
 from rbac import get_v2_assessment_or_403
 import storage
 from security_utils import (
-    hash_reset_token,
-    issue_password_reset_token,
     rate_limit_login,
     resolve_local_path,
-    verify_password_reset_token,
 )
 from storage import StoredObject
 
@@ -130,15 +126,6 @@ _ALLOWED_ROLES = {"admin", "auditor", "client"}
 class Token(BaseModel):
     access_token: str
     token_type: str
-
-
-class PasswordResetRequest(BaseModel):
-    email: EmailStr
-
-
-class PasswordResetConfirm(BaseModel):
-    token: str
-    new_password: str
 
 
 class AssessmentSummary(BaseModel):
@@ -296,6 +283,7 @@ async def login(
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
 ):
+    """Test-only legacy login. Production auth is Supabase (see auth.py); no frontend caller."""
     rate_limit_login(request, form_data.username)
     user = db.query(User).filter(User.email == form_data.username).first()
     if not user or not user.is_active or not verify_password(form_data.password, user.hashed_password):
@@ -321,79 +309,6 @@ async def login(
 @app.get("/users/me", response_model=UserResponse)
 async def get_me(current_user: User = Depends(get_current_user)):
     return current_user
-
-
-# ---------------------------------------------------------------------------
-# Password reset
-# ---------------------------------------------------------------------------
-
-
-@app.post("/password-reset/request")
-async def password_reset_request(
-    payload: PasswordResetRequest,
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    """Issue a reset token. Always returns 200 to avoid account enumeration.
-
-    The token is returned in the response body in non-production so an admin
-    can hand it to the user out-of-band. In production it is logged at INFO
-    level so it ends up in Railway logs only. Plugging in an email provider
-    is a one-line change here.
-    """
-    user = db.query(User).filter(User.email == payload.email).first()
-    response: Dict[str, Any] = {"ok": True}
-    if user and user.is_active:
-        token = issue_password_reset_token(user.id)
-        if settings.ENVIRONMENT.lower() == "production":
-            logger.info("password_reset_token_issued user=%s", user.email)
-        else:
-            response["debug_token"] = token
-        audit.record(
-            db,
-            action="user.password_reset_requested",
-            actor_id=user.id,
-            actor_email=user.email,
-            target_type="user",
-            target_id=user.id,
-            ip_address=(request.client.host if request.client else None),
-        )
-    return response
-
-
-@app.post("/password-reset/confirm")
-async def password_reset_confirm(
-    payload: PasswordResetConfirm,
-    request: Request,
-    db: Session = Depends(get_db),
-):
-    user_id = verify_password_reset_token(payload.token)
-
-    # Single-use enforcement: a leaked/intercepted token must not be replayable
-    # within its TTL. The token hash is recorded on first successful use.
-    token_hash = hash_reset_token(payload.token)
-    if db.query(PasswordResetTokenUsage).filter(
-        PasswordResetTokenUsage.token_hash == token_hash
-    ).first():
-        raise HTTPException(status_code=400, detail="This reset link has already been used.")
-
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user or not user.is_active:
-        raise HTTPException(status_code=400, detail="Invalid or expired reset token")
-    _validate_password_strength(payload.new_password)
-    user.hashed_password = get_password_hash(payload.new_password)
-    db.add(PasswordResetTokenUsage(token_hash=token_hash))
-    db.commit()
-    audit.record(
-        db,
-        action="user.password_reset_confirmed",
-        actor_id=user.id,
-        actor_email=user.email,
-        target_type="user",
-        target_id=user.id,
-        ip_address=(request.client.host if request.client else None),
-    )
-    return {"ok": True}
 
 
 # ---------------------------------------------------------------------------
@@ -464,7 +379,7 @@ async def finalize_assessment(
         return {"message": "Assessment already finalized", "finalized_at": assessment.finalized_at}
 
     assessment.finalized_at = datetime.utcnow()
-    assessment.status = "completed"
+    assessment.status = "finalized"
     assessment.completed_at = datetime.utcnow()
     db.commit()
 

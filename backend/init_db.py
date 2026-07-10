@@ -19,7 +19,7 @@ import sys
 import bcrypt
 
 import models  # noqa: F401 -- registers users + reports
-import models_extra  # noqa: F401 -- registers audit_log + assessment_members + reset-token usage
+import models_extra  # noqa: F401 -- registers audit_log + assessment_members
 import models_v2  # noqa: F401 -- registers v2 tables
 from config import settings
 from database import SessionLocal, init_db

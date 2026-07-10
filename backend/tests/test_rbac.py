@@ -27,6 +27,8 @@ class TestFinalize:
         a = _make_v2_assessment(db_session, creator_id=owner[0].id)
         r = client.post(f"/assessments/{a.id}/finalize", headers=auth_headers(owner))
         assert r.status_code == 200
+        db_session.refresh(a)
+        assert a.status == "finalized"
 
     def test_stranger_cannot_finalize(self, client, db_session, make_user, auth_headers):
         owner = make_user(role="auditor")

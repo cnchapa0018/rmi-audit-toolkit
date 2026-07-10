@@ -386,32 +386,6 @@ class Practice(Base):
     subdomain = relationship("Subdomain")
 
 
-class CalibrationExercise(Base):
-    """Auditor calibration exercise results"""
-    __tablename__ = "calibration_exercises"
-
-    id = Column(Integer, primary_key=True, index=True)
-
-    auditor_id = Column(Integer, ForeignKey("users.id"), nullable=False)
-    exercise_type = Column(String(20), nullable=False)      # QUICK_CHECK, STANDARD, FULL, INDUSTRY
-    case_study_id = Column(String(20), nullable=True)
-
-    irr_score = Column(Float, nullable=True)                # Cohen's weighted kappa
-    deviation_details = Column(JSON, nullable=True)
-    bias_pattern = Column(String(50), nullable=True)        # leniency, severity, halo, etc.
-
-    passed = Column(Boolean, nullable=True)
-    completed_at = Column(DateTime, default=datetime.utcnow)
-
-    auditor = relationship("User")
-
-
-class CMSSUploadKind(str, enum.Enum):
-    """CMMS snapshot kinds the analyzer understands."""
-    WORK_ORDERS = "work_orders"
-    PM = "pm"
-
-
 class CMMSUploadV2(Base):
     """
     A CMMS data snapshot attached to a vNext assessment.

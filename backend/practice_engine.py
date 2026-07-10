@@ -4,7 +4,7 @@ Recommendation engine that generates prioritized improvement actions
 based on assessment scores, maturity pathways, and practice entries.
 """
 import json
-from typing import Dict, List, Optional
+from typing import Dict, List
 from sqlalchemy.orm import Session
 
 from models_v2 import (
@@ -178,67 +178,6 @@ class PracticeEngine:
             "top_recommendations": top_recs,
             "by_domain": self._group_by_domain(recommendations),
         }
-
-    def get_practice_detail(self, practice_id: int) -> Optional[Dict]:
-        """Get full details of a single practice entry."""
-        practice = self.db.query(Practice).filter(Practice.id == practice_id).first()
-        if not practice:
-            return None
-
-        subdomain = self.db.query(Subdomain).filter(
-            Subdomain.id == practice.subdomain_id
-        ).first()
-
-        return {
-            "id": practice.id,
-            "practice_code": practice.practice_code,
-            "title": practice.title,
-            "description": practice.description,
-            "subdomain_code": subdomain.code if subdomain else None,
-            "subdomain_name": subdomain.name if subdomain else None,
-            "from_level": practice.from_level,
-            "to_level": practice.to_level,
-            "impact_rating": practice.impact_rating,
-            "effort_rating": practice.effort_rating,
-            "timeline": practice.timeline,
-            "tools": self._parse_json_field(practice.tools),
-            "success_metrics": self._parse_json_field(practice.success_metrics),
-            "resources": self._parse_json_field(practice.resources),
-            "iso_55001_clause": practice.iso_55001_clause,
-            "is_active": practice.is_active,
-        }
-
-    def get_subdomain_practices(self, subdomain_code: str) -> List[Dict]:
-        """Get all practices for a subdomain."""
-        subdomain = self.db.query(Subdomain).filter(
-            Subdomain.code == subdomain_code
-        ).first()
-        if not subdomain:
-            return []
-
-        practices = (
-            self.db.query(Practice)
-            .filter(
-                Practice.subdomain_id == subdomain.id,
-                Practice.is_active == True,
-            )
-            .order_by(Practice.from_level, Practice.priority_rank)
-            .all()
-        )
-
-        return [
-            {
-                "id": p.id,
-                "practice_code": p.practice_code,
-                "title": p.title,
-                "from_level": p.from_level,
-                "to_level": p.to_level,
-                "impact_rating": p.impact_rating,
-                "effort_rating": p.effort_rating,
-                "timeline": p.timeline,
-            }
-            for p in practices
-        ]
 
     # ═══════════════════════════════════════════
     #  PRIORITY CALCULATION

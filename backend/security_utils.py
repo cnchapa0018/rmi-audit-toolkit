@@ -1,16 +1,12 @@
 """
 Cross-cutting security helpers: filename sanitization, upload validation
-(now backend-agnostic via storage.py), rate limiting, and password-reset
-tokens.
+(now backend-agnostic via storage.py), and rate limiting.
 """
 from __future__ import annotations
 
-import hashlib
-import hmac
 import logging
 import os
 import re
-import secrets
 import tempfile
 import time
 import uuid
@@ -169,45 +165,3 @@ def rate_limit_login(request: Request, username: str) -> None:
     """Apply the login rate limit using IP + username as the key."""
     ip = (request.client.host if request.client else "unknown") or "unknown"
     login_limiter.check(f"{ip}|{(username or '').lower()}")
-
-
-# ---------------------------------------------------------------------------
-# Password reset tokens (HMAC-signed, stateless)
-# ---------------------------------------------------------------------------
-
-
-def _reset_secret() -> bytes:
-    return ("rmi-pw-reset::" + settings.SECRET_KEY).encode("utf-8")
-
-
-def issue_password_reset_token(user_id: int) -> str:
-    expiry = int(time.time()) + settings.PASSWORD_RESET_TOKEN_TTL_MINUTES * 60
-    nonce = secrets.token_urlsafe(8)
-    payload = f"{user_id}.{expiry}.{nonce}"
-    sig = hmac.new(_reset_secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"{payload}.{sig}"
-
-
-def verify_password_reset_token(token: str) -> int:
-    """Return the user_id if valid; raise 400 otherwise."""
-    try:
-        user_id_s, expiry_s, nonce, sig = token.split(".", 3)
-        payload = f"{user_id_s}.{expiry_s}.{nonce}"
-        expected = hmac.new(_reset_secret(), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(sig, expected):
-            raise ValueError("bad signature")
-        if int(expiry_s) < int(time.time()):
-            raise ValueError("expired")
-        return int(user_id_s)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Invalid or expired reset token")
-
-
-def hash_reset_token(token: str) -> str:
-    """Stable hash of a reset token, for single-use replay tracking.
-
-    Stored in password_reset_used so a leaked token cannot be replayed within
-    its TTL. Uses the reset secret so the stored hash isn't a plain digest of
-    the (otherwise signed) token.
-    """
-    return hmac.new(_reset_secret(), token.encode("utf-8"), hashlib.sha256).hexdigest()
