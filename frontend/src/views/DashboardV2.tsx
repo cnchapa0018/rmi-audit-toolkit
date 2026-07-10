@@ -60,6 +60,14 @@ const ChevronRightIcon: React.FC<{ size?: number }> = ({ size = 11 }) => (
 
 const VALID_STATUSES: StatusKey[] = ['DRAFT', 'IN_PROGRESS', 'COMPLETED', 'FINALIZED'];
 
+// Backend status values are lowercase ("draft" / "in_progress" / "completed" /
+// "finalized"); normalize to the uppercase StatusKey used for filters, chips,
+// and STATUS_META lookups in exactly one place.
+const toStatusKey = (status: string | null | undefined): StatusKey => {
+  const upper = (status || 'DRAFT').toUpperCase();
+  return (VALID_STATUSES as string[]).includes(upper) ? (upper as StatusKey) : 'DRAFT';
+};
+
 export const DashboardV2: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -116,7 +124,7 @@ export const DashboardV2: React.FC = () => {
   const counts = useMemo(() => {
     const c: Record<string, number> = { all: assessments.length };
     for (const a of assessments) {
-      const s = (a.status || 'DRAFT').toUpperCase();
+      const s = toStatusKey(a.status);
       c[s] = (c[s] || 0) + 1;
     }
     return c;
@@ -124,7 +132,7 @@ export const DashboardV2: React.FC = () => {
 
   const filtered = useMemo(() => {
     if (filter === 'all') return assessments;
-    return assessments.filter((a) => (a.status || 'DRAFT').toUpperCase() === filter);
+    return assessments.filter((a) => toStatusKey(a.status) === filter);
   }, [assessments, filter]);
 
   const stats = useMemo(() => {
@@ -134,7 +142,7 @@ export const DashboardV2: React.FC = () => {
       : null;
     return {
       total: assessments.length,
-      inProgress: assessments.filter((a) => (a.status || '').toUpperCase() === 'IN_PROGRESS').length,
+      inProgress: assessments.filter((a) => toStatusKey(a.status) === 'IN_PROGRESS').length,
       completed: scored.length,
       avgRMI: avg,
     };
@@ -240,7 +248,7 @@ export const DashboardV2: React.FC = () => {
           </div>
 
           {filtered.map((a) => {
-            const statusKey = ((a.status || 'DRAFT').toUpperCase() as StatusKey);
+            const statusKey = toStatusKey(a.status);
             const meta = STATUS_META[statusKey] || STATUS_META.DRAFT;
             const mode = MODE_LABELS[a.assessment_mode];
             return (

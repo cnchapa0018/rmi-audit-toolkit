@@ -5,7 +5,11 @@ import { DomainRadar } from "../../components";
 import { colorForScore, levelForScore, ScaleRuler, StatCard, DomainCard, BlindSpotsSection, PILLAR_GROUPS } from "./shared";
 import type { EvidenceBlockedQuestion, RadarView } from "./shared";
 
-export const ScoresTab: React.FC<{ assessmentId: number }> = ({ assessmentId }) => {
+export const ScoresTab: React.FC<{
+  assessmentId: number;
+  /** Navigate to a question card on the interview tab (evidence-blocked jump link). */
+  onJumpToQuestion?: (questionId: number) => void;
+}> = ({ assessmentId, onJumpToQuestion }) => {
   const { scoringResult, scoringLoading, calculateScores, domains, progress, currentAssessment } =
     useV2Store();
   const [radarView, setRadarView] = useState<RadarView>("domains");
@@ -58,11 +62,10 @@ export const ScoresTab: React.FC<{ assessmentId: number }> = ({ assessmentId }) 
   const {
     overall_rmi,
     confidence,
-    confidence_score,
     blind_spots,
     iso_55001_readiness,
   } = scoringResult;
-  const confidenceVal = confidence_score ?? confidence ?? 0;
+  const confidenceVal = confidence ?? 0;
   const overallTone = colorForScore(overall_rmi);
   const overallLevel = levelForScore(overall_rmi);
   const isoPct = Math.round(((iso_55001_readiness ?? 0) as number) * 100);
@@ -458,6 +461,7 @@ export const ScoresTab: React.FC<{ assessmentId: number }> = ({ assessmentId }) 
             name={d.name}
             score={d.score}
             subdomains={d.subdomains}
+            onJumpToQuestion={onJumpToQuestion}
           />
         ))}
       </div>

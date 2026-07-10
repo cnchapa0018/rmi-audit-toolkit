@@ -65,41 +65,66 @@ export interface ProgressInfo {
   mode: string;
   total_questions: number;
   answered: number;
+  remaining: number;
   completion_pct: number;
-  by_domain: Record<string, { total: number; answered: number; pct: number }>;
 }
 
-export interface SubdomainScoreResult {
-  subdomain_code: string;
-  subdomain_name: string;
-  raw_score: number;
-  weighted_score: number;
-  final_score: number;
+export interface EvidenceBlockedQuestionDetail {
+  question_id: number;
+  code: string;
+  claimed: number;
+  capped_to: number;
+  evidence_status: string | null;
+}
+
+/** Matches ScoringEngineV2._score_subdomain's per-subdomain result dict. */
+export interface SubdomainScoreDetail {
+  raw_score: number | null;
+  final_score: number | null;
+  response_count: number;
+  evidence_blocked: number;
+  evidence_blocked_questions: EvidenceBlockedQuestionDetail[];
   cap_applied: boolean;
   cap_reason: string | null;
-  confidence: number;
 }
 
-export interface DomainScoreResult {
-  domain_code: string;
-  domain_name: string;
-  score: number;
-  subdomains: SubdomainScoreResult[];
+/** Matches ScoringEngineV2.calculate()'s domain_results[code] entry. */
+export interface DomainScoreDetail {
+  score: number | null;
+  subdomains: Record<string, SubdomainScoreDetail>;
+}
+
+export interface CapApplied {
+  // Critical-failure caps use "question"/"domain"; cross-domain caps use
+  // "target"; CMMS-evidence caps use "subdomain"/"source". All share cap/label.
+  question?: string;
+  domain?: string;
+  target?: string;
+  subdomain?: string;
+  source?: string;
+  cap: number;
+  label: string;
+  trigger_score?: number;
+}
+
+export interface BlindSpot {
+  subdomain: string;
+  variance: number;
+  severity: "warning" | "critical";
+  role_averages: Record<string, number>;
 }
 
 export interface ScoringResult {
   assessment_id: number;
-  overall_rmi: number;
-  maturity_level: string;
+  overall_rmi: number | null;
+  maturity_level: string | null;
   confidence: number | null;
-  confidence_score: number;
   confidence_band: [number | null, number | null];
-  domains: DomainScoreResult[];
-  blind_spots: string[];
-  cross_domain_caps: string[];
-  caps_applied: string[];
-  iso_55001_readiness: number;
+  domains: Record<string, DomainScoreDetail>;
+  caps_applied: CapApplied[];
+  blind_spots: BlindSpot[];
   velocity: Record<string, any> | null;
+  iso_55001_readiness: number | null;
   domain_weights: Record<string, number>;
   calculated_at: string;
 }
@@ -162,17 +187,6 @@ export interface RecommendationsResponse {
   by_domain: Record<string, PracticeRecommendation[]>;
 }
 
-export interface PracticeDetail {
-  id: number;
-  practice_id: string;
-  title: string;
-  subdomain_code: string;
-  pathways: Record<string, any>;
-  references: any;
-  industry_variations: any;
-  tools: any;
-}
-
 export interface ISOClauseResult {
   clause: string;
   name: string;
@@ -219,6 +233,8 @@ export interface AIEvidenceAnalysis {
   key_findings: string[];
   analyzed_kind: "image" | "pdf" | "unsupported";
   analyzed_at: string;
+  ai_verdict?: "relevant" | "irrelevant" | "unclear";
+  evidence_status?: string | null;
 }
 
 export interface CMMSUpload {
@@ -240,12 +256,7 @@ export interface CMMSUpload {
 // ═══════════════════════════════════════════
 
 export const v2API = {
-  // ── Health & Framework ──
-  health: async () => {
-    const r = await api.get("/api/v2/health");
-    return r.data;
-  },
-
+  // ── Framework ──
   getFramework: async (): Promise<FrameworkResponse> => {
     const r = await api.get("/api/v2/framework");
     return r.data;
@@ -317,6 +328,15 @@ export const v2API = {
       response_value: string | null;
       respondent_role: string | null;
       evidence_notes: string | null;
+      evidence_status: string | null;
+      evidence_grade: string | null;
+      evidence_file: EvidenceFileMeta | null;
+      ai_analysis: {
+        suggested_score: number | null;
+        observations: string | null;
+        confidence: string | null;
+        analyzed_at: string | null;
+      } | null;
       is_na: boolean;
     }>
   > => {
@@ -357,24 +377,6 @@ export const v2API = {
     return r.data;
   },
 
-  submitBulkResponses: async (
-    assessmentId: number,
-    responses: Array<{
-      question_id: number;
-      response_value: string;
-      numeric_score: number;
-      respondent_role?: string;
-    }>
-  ) => {
-    const r = await api.post(
-      `/api/v2/assessments/${assessmentId}/responses/bulk`,
-      {
-        responses,
-      }
-    );
-    return r.data;
-  },
-
   // ── Scoring ──
   calculateScores: async (assessmentId: number): Promise<ScoringResult> => {
     const r = await api.post(
@@ -409,18 +411,6 @@ export const v2API = {
     };
   },
 
-  getIndustryStats: async (industry: string) => {
-    const r = await api.get(`/api/v2/benchmarks/industry/${industry}`);
-    return r.data;
-  },
-
-  portfolioBenchmark: async (assessmentIds: number[]) => {
-    const r = await api.post("/api/v2/benchmarks/portfolio", {
-      assessment_ids: assessmentIds,
-    });
-    return r.data;
-  },
-
   // ── Practice Library ──
   getRecommendations: async (
     assessmentId: number,
@@ -432,16 +422,6 @@ export const v2API = {
         params: { top_n: topN },
       }
     );
-    return r.data;
-  },
-
-  getPracticeDetail: async (practiceId: number): Promise<PracticeDetail> => {
-    const r = await api.get(`/api/v2/practices/${practiceId}`);
-    return r.data;
-  },
-
-  getSubdomainPractices: async (subdomainCode: string) => {
-    const r = await api.get(`/api/v2/practices/subdomain/${subdomainCode}`);
     return r.data;
   },
 
@@ -466,6 +446,7 @@ export const v2API = {
     ai_reason: string | null;
     ai_suggested_score: number | null;
     ai_confidence: string | null;
+    key_findings: string[];
     accepted: boolean;
   }> => {
     const fd = new FormData();
@@ -502,6 +483,23 @@ export const v2API = {
   ): Promise<AIEvidenceAnalysis> => {
     const r = await api.post(
       `/api/v2/assessments/${assessmentId}/responses/${questionId}/analyze-evidence`,
+    );
+    return r.data;
+  },
+
+  /** Human verification: accept / reject / revoke evidence credit. */
+  updateEvidenceStatus: async (
+    assessmentId: number,
+    questionId: number,
+    body: { status: string; evidence_grade?: string; note?: string },
+  ): Promise<{
+    question_id: number;
+    evidence_status: string;
+    evidence_grade: string | null;
+  }> => {
+    const r = await api.patch(
+      `/api/v2/assessments/${assessmentId}/responses/${questionId}/evidence-status`,
+      body,
     );
     return r.data;
   },
@@ -552,23 +550,6 @@ export const v2API = {
 
   finalizeAssessment: async (assessmentId: number) => {
     const r = await api.post(`/assessments/${assessmentId}/finalize`);
-    return r.data;
-  },
-
-  // ── Direct Questions ──
-  listAllQuestions: async (
-    domain?: string,
-    subdomain?: string
-  ): Promise<QuestionV2[]> => {
-    const params: Record<string, string> = {};
-    if (domain) params.domain = domain;
-    if (subdomain) params.subdomain = subdomain;
-    const r = await api.get("/api/v2/questions", { params });
-    return r.data;
-  },
-
-  getCalibration: async (questionId: number) => {
-    const r = await api.get(`/api/v2/questions/${questionId}/calibration`);
     return r.data;
   },
 };

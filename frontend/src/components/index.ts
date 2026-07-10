@@ -1,6 +1,6 @@
 export { Button } from './Button';
 export { Card } from './Card';
-export { Input, TextArea } from './Input';
+export { Input } from './Input';
 export { Modal } from './Modal';
 export { Sidebar } from './Sidebar';
 export { EvidenceWidget } from './EvidenceWidget';

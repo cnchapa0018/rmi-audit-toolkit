@@ -1,8 +1,9 @@
 import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import { useNavigate, useParams } from "react-router-dom";
+import { v2API } from "../api/clientV2";
 import type { QuestionV2 } from "../api/clientV2";
 import { useV2Store } from "../api/storeV2";
-import { Card, EvidenceWidget, CMMSUploadPanel, ErrorBoundary } from "../components";
+import { Card, Button, Modal, EvidenceWidget, CMMSUploadPanel, ErrorBoundary } from "../components";
 import { theme } from "../styles/theme";
 import { ScoresTab } from "./assessment/ScoresTab";
 import { BenchmarkTab } from "./assessment/BenchmarkTab";
@@ -26,6 +27,49 @@ const MODE_META: Record<string, { label: string; scope: string }> = {
   quickscan: { label: "QuickScan", scope: "15 questions" },
   standard: { label: "Standard", scope: "~75 questions" },
   deepdive: { label: "DeepDive", scope: "150 questions" },
+};
+
+// Non-LIKERT question types get a small badge on the card so the assessor
+// knows why the score control looks different (Yes/No for BINARY, or a
+// rubric-annotated 1-5 for these three).
+const TYPE_BADGE_LABELS: Record<string, string> = {
+  OBSERVATIONAL: "Observation",
+  DATA_INPUT: "Data input",
+  MULTI_SELECT: "Multi-select",
+};
+
+/** Parse scoring_rubric defensively — it may arrive as a JSON string. */
+const parseRubric = (q: QuestionV2): Record<string, string> => {
+  try {
+    const r =
+      typeof q.scoring_rubric === "string"
+        ? JSON.parse(q.scoring_rubric)
+        : q.scoring_rubric;
+    return r && typeof r === "object" ? r : {};
+  } catch {
+    return {};
+  }
+};
+
+/** BINARY "Yes" maps to the question's max rubric level (5 unless the bank
+ * defines a narrower rubric for that specific question); "No" is always 1. */
+const yesLevelFor = (q: QuestionV2): number => {
+  const levels = Object.keys(parseRubric(q))
+    .map(Number)
+    .filter((n) => !isNaN(n));
+  return levels.length > 0 ? Math.max(...levels) : 5;
+};
+
+/** Yes/No is only an honest control when the rubric is genuinely 2-state.
+ * Most bank questions tagged BINARY carry a full graduated 1-5 rubric —
+ * collapsing those to {1,5} would discard levels 2-4 and skew scores to the
+ * extremes, so they fall back to the Likert buttons (with their rubric). */
+const rendersAsBinary = (q: QuestionV2): boolean => {
+  if (q.question_type !== "BINARY") return false;
+  const levels = Object.keys(parseRubric(q))
+    .map(Number)
+    .filter((n) => !isNaN(n));
+  return levels.length <= 2;
 };
 
 export const AssessmentV2Detail: React.FC = () => {
@@ -137,7 +181,6 @@ export const AssessmentV2Detail: React.FC = () => {
         const msg = typeof detail === "string" ? detail : JSON.stringify(detail);
         setSaveStatus((prev) => ({ ...prev, [questionId]: "error" }));
         setSaveErrors((prev) => ({ ...prev, [questionId]: msg }));
-        // eslint-disable-next-line no-console
         console.error(`autoSave q=${questionId} failed:`, err);
       }
     },
@@ -206,6 +249,30 @@ export const AssessmentV2Detail: React.FC = () => {
     setActiveTab("scores");
   };
 
+  // Jump from the Scores tab's evidence-blocked list to the question card.
+  const handleJumpToQuestion = useCallback(
+    (questionId: number) => {
+      const q = questions.find((x) => x.id === questionId);
+      if (q) {
+        const domCode =
+          q.domain_code ||
+          q.domain ||
+          (q.subdomain_code ? q.subdomain_code.split(".")[0] : null);
+        if (domCode) setCurrentDomain(domCode);
+        if (q.subdomain_code) setCurrentSubdomain(q.subdomain_code);
+        setEvidenceFilter("all");
+      }
+      setActiveTab("interview");
+      // Scroll after the interview tab has rendered the target card.
+      setTimeout(() => {
+        document
+          .getElementById(`q-${questionId}`)
+          ?.scrollIntoView({ behavior: "smooth", block: "center" });
+      }, 150);
+    },
+    [questions]
+  );
+
   const [modeChanging, setModeChanging] = useState(false);
   const handleChangeMode = async (newMode: string) => {
     const cur = MODE_META[currentAssessment?.assessment_mode || ""]?.label || "current";
@@ -225,6 +292,27 @@ export const AssessmentV2Detail: React.FC = () => {
       await Promise.all([loadQuestions(id, selectedRole), loadProgress(id)]);
     } finally {
       setModeChanging(false);
+    }
+  };
+
+  const [showFinalizeConfirm, setShowFinalizeConfirm] = useState(false);
+  const [finalizing, setFinalizing] = useState(false);
+  const [finalizeError, setFinalizeError] = useState<string | null>(null);
+
+  const handleFinalize = async () => {
+    setFinalizing(true);
+    setFinalizeError(null);
+    try {
+      await v2API.finalizeAssessment(id);
+      setShowFinalizeConfirm(false);
+      // Reload so the read-only guards (finalized_at-gated UI) engage.
+      await loadAssessment(id);
+    } catch (e: any) {
+      setFinalizeError(
+        e?.response?.data?.detail || e?.message || "Failed to finalize assessment."
+      );
+    } finally {
+      setFinalizing(false);
     }
   };
 
@@ -373,20 +461,79 @@ export const AssessmentV2Detail: React.FC = () => {
               )}
             </div>
           </div>
-          {currentAssessment.overall_rmi != null && (
-            <div className="card" style={{ padding: "14px 20px", textAlign: "right", minWidth: 160 }}>
-              <div className="label" style={{ marginBottom: 6 }}>Overall RMI</div>
-              <div className="num" style={{ fontSize: 36, color: "var(--accent)" }}>
-                {Number(currentAssessment.overall_rmi).toFixed(2)}
-                <span className="unit" style={{ fontSize: 14, color: "var(--muted)" }}> / 5.0</span>
+          <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 10 }}>
+            {currentAssessment.overall_rmi != null && (
+              <div className="card" style={{ padding: "14px 20px", textAlign: "right", minWidth: 160 }}>
+                <div className="label" style={{ marginBottom: 6 }}>Overall RMI</div>
+                <div className="num" style={{ fontSize: 36, color: "var(--accent)" }}>
+                  {Number(currentAssessment.overall_rmi).toFixed(2)}
+                  <span className="unit" style={{ fontSize: 14, color: "var(--muted)" }}> / 5.0</span>
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
+                  {currentAssessment.maturity_level}
+                </div>
               </div>
-              <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
-                {currentAssessment.maturity_level}
-              </div>
-            </div>
-          )}
+            )}
+            {currentAssessment.finalized_at ? (
+              <span
+                className="chip"
+                style={{ background: "var(--accent-soft)", color: "var(--accent)" }}
+              >
+                Finalized
+              </span>
+            ) : (
+              <Button variant="outline" onClick={() => setShowFinalizeConfirm(true)}>
+                Finalize assessment
+              </Button>
+            )}
+          </div>
         </div>
       </div>
+
+      <Modal
+        isOpen={showFinalizeConfirm}
+        onClose={() => {
+          if (finalizing) return;
+          setShowFinalizeConfirm(false);
+          setFinalizeError(null);
+        }}
+        title="Finalize assessment?"
+      >
+        <p style={{ fontSize: 13.5, color: "var(--ink-2)", lineHeight: 1.6, margin: "0 0 16px" }}>
+          Finalizing locks all responses and evidence. This cannot be undone from the UI.
+        </p>
+        {finalizeError && (
+          <div
+            style={{
+              padding: "10px 14px",
+              borderRadius: 8,
+              background: "rgba(194, 83, 60, 0.08)",
+              border: "1px solid rgba(194, 83, 60, 0.30)",
+              color: "var(--danger)",
+              fontSize: 12.5,
+              marginBottom: 12,
+            }}
+          >
+            {finalizeError}
+          </div>
+        )}
+        <div style={{ display: "flex", gap: 12, justifyContent: "flex-end" }}>
+          <Button
+            variant="outline"
+            type="button"
+            disabled={finalizing}
+            onClick={() => {
+              setShowFinalizeConfirm(false);
+              setFinalizeError(null);
+            }}
+          >
+            Cancel
+          </Button>
+          <Button type="button" disabled={finalizing} onClick={handleFinalize}>
+            {finalizing ? "Finalizing…" : "Finalize assessment"}
+          </Button>
+        </div>
+      </Modal>
 
       {/* Tab Nav */}
       <div
@@ -598,7 +745,7 @@ export const AssessmentV2Detail: React.FC = () => {
                               5
                             </td>
                             <td style={{ padding: "4px 8px" }}>
-                              <strong>World-Class</strong> — Industry-leading,
+                              <strong>Prescriptive</strong> — Industry-leading,
                               continuous improvement
                             </td>
                           </tr>
@@ -941,7 +1088,7 @@ export const AssessmentV2Detail: React.FC = () => {
               >
                 {currentQuestions.map((q) => (
                   <Card key={q.id}>
-                    <div style={{ padding: "20px" }}>
+                    <div id={`q-${q.id}`} style={{ padding: "20px" }}>
                       {/* Question Header */}
                       <div
                         style={{
@@ -996,6 +1143,20 @@ export const AssessmentV2Detail: React.FC = () => {
                                 }}
                               >
                                 EVIDENCE REQ
+                              </span>
+                            )}
+                            {TYPE_BADGE_LABELS[q.question_type] && (
+                              <span
+                                style={{
+                                  fontSize: "0.65rem",
+                                  padding: "1px 6px",
+                                  borderRadius: "4px",
+                                  fontWeight: 600,
+                                  background: "rgba(99,102,241,0.12)",
+                                  color: "#6366F1",
+                                }}
+                              >
+                                {TYPE_BADGE_LABELS[q.question_type]}
                               </span>
                             )}
                             <span
@@ -1097,38 +1258,97 @@ export const AssessmentV2Detail: React.FC = () => {
                         >
                           Score:
                         </span>
-                        {[1, 2, 3, 4, 5].map((s) => {
-                          const isSelected = responses[q.id]?.score === s;
-                          return (
-                            <button
-                              key={s}
-                              onClick={() => handleScoreSelect(q.id, s)}
-                              disabled={saveStatus[q.id] === "saving"}
-                              style={{
-                                width: "40px",
-                                height: "40px",
-                                borderRadius: "8px",
-                                border: "2px solid",
-                                borderColor: isSelected
-                                  ? theme.colors.primary
-                                  : "rgba(0,0,0,0.12)",
-                                background: isSelected
-                                  ? theme.colors.primary
-                                  : "#FFFFFF",
-                                color: isSelected ? "#fff" : "#333333",
-                                fontWeight: 700,
-                                fontSize: "1rem",
-                                cursor: "pointer",
-                                transition: "all 0.15s ease",
-                                fontFamily: theme.typography.fontFamily.primary,
-                                opacity:
-                                  saveStatus[q.id] === "saving" ? 0.6 : 1,
-                              }}
-                            >
-                              {s}
-                            </button>
-                          );
-                        })}
+                        {rendersAsBinary(q) ? (
+                          (() => {
+                            const yesLevel = yesLevelFor(q);
+                            const saved = responses[q.id]?.score;
+                            return (
+                              <>
+                                {([
+                                  ["No", 1],
+                                  ["Yes", yesLevel],
+                                ] as const).map(([label, val]) => {
+                                  const isSelected = saved === val;
+                                  return (
+                                    <button
+                                      key={label}
+                                      onClick={() => handleScoreSelect(q.id, val)}
+                                      disabled={saveStatus[q.id] === "saving"}
+                                      style={{
+                                        minWidth: "64px",
+                                        height: "40px",
+                                        padding: "0 14px",
+                                        borderRadius: "8px",
+                                        border: "2px solid",
+                                        borderColor: isSelected
+                                          ? theme.colors.primary
+                                          : "rgba(0,0,0,0.12)",
+                                        background: isSelected
+                                          ? theme.colors.primary
+                                          : "#FFFFFF",
+                                        color: isSelected ? "#fff" : "#333333",
+                                        fontWeight: 700,
+                                        fontSize: "0.875rem",
+                                        cursor: "pointer",
+                                        transition: "all 0.15s ease",
+                                        fontFamily: theme.typography.fontFamily.primary,
+                                        opacity:
+                                          saveStatus[q.id] === "saving" ? 0.6 : 1,
+                                      }}
+                                    >
+                                      {label}
+                                    </button>
+                                  );
+                                })}
+                                {saved != null && saved !== 1 && saved !== yesLevel && (
+                                  <span
+                                    style={{
+                                      marginLeft: "8px",
+                                      fontSize: "0.7rem",
+                                      color: "#8A8A86",
+                                      fontStyle: "italic",
+                                    }}
+                                  >
+                                    saved: {saved}
+                                  </span>
+                                )}
+                              </>
+                            );
+                          })()
+                        ) : (
+                          [1, 2, 3, 4, 5].map((s) => {
+                            const isSelected = responses[q.id]?.score === s;
+                            return (
+                              <button
+                                key={s}
+                                onClick={() => handleScoreSelect(q.id, s)}
+                                disabled={saveStatus[q.id] === "saving"}
+                                style={{
+                                  width: "40px",
+                                  height: "40px",
+                                  borderRadius: "8px",
+                                  border: "2px solid",
+                                  borderColor: isSelected
+                                    ? theme.colors.primary
+                                    : "rgba(0,0,0,0.12)",
+                                  background: isSelected
+                                    ? theme.colors.primary
+                                    : "#FFFFFF",
+                                  color: isSelected ? "#fff" : "#333333",
+                                  fontWeight: 700,
+                                  fontSize: "1rem",
+                                  cursor: "pointer",
+                                  transition: "all 0.15s ease",
+                                  fontFamily: theme.typography.fontFamily.primary,
+                                  opacity:
+                                    saveStatus[q.id] === "saving" ? 0.6 : 1,
+                                }}
+                              >
+                                {s}
+                              </button>
+                            );
+                          })
+                        )}
                         {/* Auto-save status indicator */}
                         <span
                           style={{
@@ -1192,13 +1412,15 @@ export const AssessmentV2Detail: React.FC = () => {
                         />
                       )}
 
-                      {/* Evidence upload + AI analysis */}
+                      {/* Evidence upload + AI analysis + human verification */}
                       <ErrorBoundary fallbackLabel="Evidence widget error.">
                         <EvidenceWidget
                           assessmentId={id}
                           questionId={q.id}
                           evidenceFile={responseExtras[q.id]?.evidence_file ?? null}
                           aiAnalysis={responseExtras[q.id]?.ai_analysis ?? null}
+                          evidenceStatus={responseExtras[q.id]?.evidence_status ?? null}
+                          evidenceGrade={responseExtras[q.id]?.evidence_grade ?? null}
                           onAcceptSuggestedScore={(score) => handleScoreSelect(q.id, score)}
                         />
                       </ErrorBoundary>
@@ -1227,7 +1449,7 @@ export const AssessmentV2Detail: React.FC = () => {
 
       {activeTab === "scores" && (
         <ErrorBoundary fallbackLabel="Could not render Scores.">
-          <ScoresTab assessmentId={id} />
+          <ScoresTab assessmentId={id} onJumpToQuestion={handleJumpToQuestion} />
         </ErrorBoundary>
       )}
 

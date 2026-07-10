@@ -69,6 +69,7 @@ const SubRow: React.FC<{
   capApplied: boolean;
   evidenceBlocked?: number;
   evidenceBlockedQuestions?: EvidenceBlockedQuestion[];
+  onJumpToQuestion?: (questionId: number) => void;
 }> = ({
   code,
   name,
@@ -76,6 +77,7 @@ const SubRow: React.FC<{
   capApplied,
   evidenceBlocked = 0,
   evidenceBlockedQuestions = [],
+  onJumpToQuestion,
 }) => {
   const c = colorForScore(score);
   const pct = ((score ?? 0) / 5) * 100;
@@ -185,16 +187,39 @@ const SubRow: React.FC<{
                 borderTop: "1px dashed var(--line)",
               }}
             >
-              <span
-                style={{
-                  fontFamily: "'JetBrains Mono', monospace",
-                  fontSize: 11,
-                  color: "var(--muted)",
-                  fontWeight: 600,
-                }}
-              >
-                {q.code}
-              </span>
+              {onJumpToQuestion ? (
+                <button
+                  type="button"
+                  onClick={() => onJumpToQuestion(q.question_id)}
+                  title="Open this question on the interview tab"
+                  style={{
+                    fontFamily: "'JetBrains Mono', monospace",
+                    fontSize: 11,
+                    color: "var(--accent)",
+                    fontWeight: 600,
+                    background: "none",
+                    border: "none",
+                    padding: 0,
+                    cursor: "pointer",
+                    textAlign: "left",
+                    textDecoration: "underline",
+                    textUnderlineOffset: 3,
+                  }}
+                >
+                  {q.code} ↗
+                </button>
+              ) : (
+                <span
+                  style={{
+                    fontFamily: "'JetBrains Mono', monospace",
+                    fontSize: 11,
+                    color: "var(--muted)",
+                    fontWeight: 600,
+                  }}
+                >
+                  {q.code}
+                </span>
+              )}
               <span style={{ color: "var(--muted)" }}>
                 Status: <span style={{ color: "var(--warn)", fontWeight: 600 }}>
                   {q.evidence_status || "—"}
@@ -232,7 +257,8 @@ const DomainCard: React.FC<{
     evidenceBlocked: number;
     evidenceBlockedQuestions: EvidenceBlockedQuestion[];
   }>;
-}> = ({ code, name, score, subdomains }) => {
+  onJumpToQuestion?: (questionId: number) => void;
+}> = ({ code, name, score, subdomains, onJumpToQuestion }) => {
   const c = colorForScore(score);
   const lvl = levelForScore(score);
   const anyCapped = subdomains.some((s) => s.capApplied);
@@ -270,7 +296,7 @@ const DomainCard: React.FC<{
       </div>
       <div className="domain-card-body">
         {subdomains.map((s) => (
-          <SubRow key={s.code} {...s} />
+          <SubRow key={s.code} {...s} onJumpToQuestion={onJumpToQuestion} />
         ))}
       </div>
     </div>
@@ -291,6 +317,7 @@ const ROLE_LABELS: Record<string, string> = {
   PLANNER: "Planner",
   MANAGER: "Manager",
   RELIABILITY_ENGINEER: "Reliability Eng.",
+  OPERATIONS: "Operations",
   UNKNOWN: "Unknown role",
 };
 

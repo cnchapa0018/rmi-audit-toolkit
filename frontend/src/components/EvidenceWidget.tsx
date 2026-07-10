@@ -14,6 +14,7 @@ interface AIAnalysis {
   observations: string | null;
   confidence: string | null;
   analyzed_at: string | null;
+  key_findings?: string[] | null;
 }
 
 interface EvidenceWidgetProps {
@@ -21,12 +22,23 @@ interface EvidenceWidgetProps {
   questionId: number;
   evidenceFile?: EvidenceFile | null;
   aiAnalysis?: AIAnalysis | null;
-  /** Called when AI returns a suggested score and the auditor accepts it. */
+  /** Persisted evidence verification status (from GET /responses). */
+  evidenceStatus?: string | null;
+  /** Persisted evidence grade A–D (set on human acceptance). */
+  evidenceGrade?: string | null;
+  /** Called when AI returns a suggested score and the auditor adopts it as their answer. */
   onAcceptSuggestedScore?: (score: number) => void;
   disabled?: boolean;
 }
 
 const ACCEPTED_EXTENSIONS = '.pdf,.png,.jpg,.jpeg';
+
+const GRADE_MULTIPLIERS: Record<string, string> = {
+  A: '×1.00',
+  B: '×0.95',
+  C: '×0.85',
+  D: '×0.75',
+};
 
 const formatBytes = (n: number | null) => {
   if (n == null) return '';
@@ -46,12 +58,14 @@ export const EvidenceWidget: React.FC<EvidenceWidgetProps> = ({
   questionId,
   evidenceFile,
   aiAnalysis,
+  evidenceStatus,
+  evidenceGrade,
   onAcceptSuggestedScore,
   disabled,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const { uploadEvidence, deleteEvidence, analyzeEvidence } = useV2Store();
-  const [busy, setBusy] = useState<null | 'upload' | 'analyze' | 'delete' | 'preview'>(null);
+  const { uploadEvidence, deleteEvidence, analyzeEvidence, setEvidenceStatus } = useV2Store();
+  const [busy, setBusy] = useState<null | 'upload' | 'analyze' | 'delete' | 'preview' | 'verify'>(null);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [verdict, setVerdict] = useState<{
@@ -59,6 +73,8 @@ export const EvidenceWidget: React.FC<EvidenceWidgetProps> = ({
     ai_verdict: 'relevant' | 'irrelevant' | 'unclear';
     ai_reason: string | null;
   } | null>(null);
+  const [reviewGrade, setReviewGrade] = useState<'A' | 'B' | 'C' | 'D'>('A');
+  const [reviewNote, setReviewNote] = useState('');
 
   const isImage = evidenceFile?.mime?.startsWith('image/');
 
@@ -126,8 +142,85 @@ export const EvidenceWidget: React.FC<EvidenceWidgetProps> = ({
     }
   };
 
+  const handleVerify = async (target: 'accepted' | 'rejected' | 'pending_verification') => {
+    setError(null);
+    setBusy('verify');
+    try {
+      await setEvidenceStatus(assessmentId, questionId, {
+        status: target,
+        ...(target === 'accepted' ? { evidence_grade: reviewGrade } : {}),
+        ...(reviewNote.trim() ? { note: reviewNote.trim() } : {}),
+      });
+      setReviewNote('');
+      // Persisted status is now authoritative — drop the transient verdict banner.
+      setVerdict(null);
+    } catch (e: any) {
+      setError(e?.response?.data?.detail || e?.message || 'Failed to update evidence status');
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const hasFile = !!evidenceFile;
   const hasAI = !!aiAnalysis && aiAnalysis.analyzed_at;
+  const keyFindings = (aiAnalysis?.key_findings || []).filter(Boolean);
+
+  // Banner status: persisted status wins; fall back to the transient upload
+  // verdict right after an upload (before responses are reloaded).
+  const persistedStatus =
+    evidenceStatus && evidenceStatus !== 'not_required' ? evidenceStatus : null;
+  const transientStatus = verdict
+    ? verdict.ai_verdict === 'relevant'
+      ? 'pending_verification'
+      : verdict.ai_verdict === 'irrelevant'
+      ? 'rejected'
+      : 'pending_evidence'
+    : null;
+  const status = persistedStatus ?? transientStatus;
+
+  const showBanner = status != null && (status !== 'pending_evidence' || hasFile);
+  const showReviewControls =
+    hasFile &&
+    !disabled &&
+    (status === 'pending_verification' || status === 'rejected' || status === 'pending_evidence');
+  const requiresNote = status === 'rejected';
+
+  const bannerTone = (() => {
+    switch (status) {
+      case 'accepted':
+        return {
+          bg: 'rgba(13,138,94,0.08)',
+          bd: 'rgba(13,138,94,0.30)',
+          fg: 'var(--ok)',
+          icon: '✓',
+          label: 'Evidence accepted — full credit',
+        };
+      case 'pending_verification':
+        return {
+          bg: 'rgba(59,130,246,0.08)',
+          bd: 'rgba(59,130,246,0.30)',
+          fg: 'var(--accent)',
+          icon: '◔',
+          label: 'AI judged relevant — awaiting reviewer acceptance',
+        };
+      case 'rejected':
+        return {
+          bg: 'rgba(194,83,60,0.08)',
+          bd: 'rgba(194,83,60,0.35)',
+          fg: 'var(--danger)',
+          icon: '⚠',
+          label: 'Rejected — not valid evidence',
+        };
+      default: // pending_evidence with a file present
+        return {
+          bg: 'rgba(184,134,11,0.08)',
+          bd: 'rgba(184,134,11,0.35)',
+          fg: 'var(--warn)',
+          icon: '⏸',
+          label: 'Not counted — could not be verified',
+        };
+    }
+  })();
 
   return (
     <div
@@ -213,34 +306,174 @@ export const EvidenceWidget: React.FC<EvidenceWidgetProps> = ({
         </div>
       )}
 
-      {verdict && (
-        (() => {
-          const v = verdict.ai_verdict;
-          const tone =
-            v === 'irrelevant'
-              ? { bg: 'rgba(194,83,60,0.08)', bd: 'rgba(194,83,60,0.35)', fg: 'var(--danger)', icon: '⚠', label: 'Rejected — not valid evidence' }
-              : v === 'relevant'
-              ? { bg: 'rgba(13,138,94,0.08)', bd: 'rgba(13,138,94,0.30)', fg: 'var(--ok)', icon: '✓', label: 'Accepted — relevant evidence' }
-              : { bg: 'rgba(184,134,11,0.08)', bd: 'rgba(184,134,11,0.35)', fg: 'var(--warn)', icon: '⏸', label: 'Not counted — could not verify' };
-          return (
-            <div style={{ marginTop: 8, padding: '8px 10px', borderRadius: 6, background: tone.bg, border: `1px solid ${tone.bd}`, fontSize: 11.5 }}>
-              <div style={{ color: tone.fg, fontWeight: 700 }}>{tone.icon} Reliability reviewer · {tone.label}</div>
-              {verdict.ai_reason && (
-                <div style={{ marginTop: 3, color: 'var(--ink-2)', lineHeight: 1.45 }}>{verdict.ai_reason}</div>
-              )}
-              {v === 'irrelevant' && (
-                <div style={{ marginTop: 3, color: 'var(--muted)' }}>
-                  This file does not count toward scoring confidence. Upload evidence that actually addresses the question.
-                </div>
-              )}
-              {v === 'unclear' && (
-                <div style={{ marginTop: 3, color: 'var(--muted)' }}>
-                  It does not count toward confidence yet. Re-run “Analyze with AI”, or replace it with clearer evidence.
-                </div>
-              )}
+      {showBanner && (
+        <div
+          style={{
+            marginTop: 8,
+            padding: '8px 10px',
+            borderRadius: 6,
+            background: bannerTone.bg,
+            border: `1px solid ${bannerTone.bd}`,
+            fontSize: 11.5,
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <span style={{ color: bannerTone.fg, fontWeight: 700 }}>
+              {bannerTone.icon} Reliability reviewer · {bannerTone.label}
+            </span>
+            {status === 'accepted' && evidenceGrade && (
+              <span
+                style={{
+                  fontFamily: "'JetBrains Mono', monospace",
+                  fontSize: 10,
+                  fontWeight: 700,
+                  padding: '2px 7px',
+                  borderRadius: 4,
+                  background: 'rgba(13,138,94,0.14)',
+                  border: '1px solid rgba(13,138,94,0.30)',
+                  color: 'var(--ok)',
+                  letterSpacing: '0.05em',
+                }}
+                title={`Evidence grade ${evidenceGrade} (${GRADE_MULTIPLIERS[evidenceGrade] || ''})`}
+              >
+                GRADE {evidenceGrade} {GRADE_MULTIPLIERS[evidenceGrade] || ''}
+              </span>
+            )}
+          </div>
+          {verdict?.ai_reason && (
+            <div style={{ marginTop: 3, color: 'var(--ink-2)', lineHeight: 1.45 }}>{verdict.ai_reason}</div>
+          )}
+          {status === 'rejected' && (
+            <div style={{ marginTop: 3, color: 'var(--muted)' }}>
+              This file does not count toward scoring confidence. Upload evidence that actually
+              addresses the question, or a reviewer can override with a note below.
             </div>
-          );
-        })()
+          )}
+          {status === 'pending_verification' && (
+            <div style={{ marginTop: 3, color: 'var(--muted)' }}>
+              The AI gate found this relevant, but scores ≥ 4 stay capped at 3.0 until a reviewer
+              accepts the evidence.
+            </div>
+          )}
+          {status === 'pending_evidence' && hasFile && (
+            <div style={{ marginTop: 3, color: 'var(--muted)' }}>
+              It does not count toward confidence yet. Re-run “Analyze with AI”, replace it with
+              clearer evidence, or a reviewer can verify it manually below.
+            </div>
+          )}
+          {status === 'accepted' && (
+            <div style={{ marginTop: 6 }}>
+              <button
+                type="button"
+                className="btn sm ghost"
+                onClick={() => handleVerify('pending_verification')}
+                disabled={busy !== null || disabled}
+                title="Revoke acceptance — evidence returns to awaiting review and the grade is cleared"
+              >
+                {busy === 'verify' ? '…' : 'Revoke acceptance'}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
+      {showReviewControls && (
+        <div
+          style={{
+            marginTop: 8,
+            padding: '8px 10px',
+            borderRadius: 6,
+            background: 'var(--surface)',
+            border: '1px solid var(--line)',
+          }}
+        >
+          <div
+            style={{
+              fontSize: 10.5,
+              color: 'var(--muted)',
+              textTransform: 'uppercase',
+              letterSpacing: '0.08em',
+              fontWeight: 600,
+              marginBottom: 6,
+            }}
+          >
+            Reviewer verification
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            <label style={{ color: 'var(--muted)', fontSize: 11.5 }}>
+              Grade{' '}
+              <select
+                value={reviewGrade}
+                onChange={(e) => setReviewGrade(e.target.value as 'A' | 'B' | 'C' | 'D')}
+                disabled={busy !== null}
+                style={{ fontSize: 12, padding: '3px 6px' }}
+              >
+                {(['A', 'B', 'C', 'D'] as const).map((g) => (
+                  <option key={g} value={g}>
+                    {g} ({GRADE_MULTIPLIERS[g]})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              className="btn sm primary"
+              onClick={() => handleVerify('accepted')}
+              disabled={busy !== null || (requiresNote && !reviewNote.trim())}
+              title={
+                requiresNote
+                  ? 'Overriding a rejection requires a note'
+                  : 'Accept this file as valid evidence — lifts the 3.0 cap for this question'
+              }
+            >
+              {busy === 'verify' ? '…' : 'Accept evidence'}
+            </button>
+            {status !== 'rejected' && (
+              <button
+                type="button"
+                className="btn sm danger"
+                onClick={() => handleVerify('rejected')}
+                disabled={busy !== null}
+              >
+                Reject
+              </button>
+            )}
+            {status === 'pending_evidence' && (
+              <button
+                type="button"
+                className="btn sm ghost"
+                onClick={() => handleVerify('pending_verification')}
+                disabled={busy !== null}
+                title="Mark as relevant, pending acceptance (overrides an unsure AI verdict)"
+              >
+                Mark relevant
+              </button>
+            )}
+          </div>
+          {requiresNote && (
+            <input
+              type="text"
+              value={reviewNote}
+              onChange={(e) => setReviewNote(e.target.value)}
+              placeholder="Required: why are you overriding the rejection?"
+              disabled={busy !== null}
+              style={{
+                marginTop: 8,
+                width: '100%',
+                padding: '6px 8px',
+                borderRadius: 6,
+                border: '1px solid var(--line)',
+                background: 'var(--surface-2)',
+                color: 'var(--ink)',
+                fontSize: 12,
+              }}
+            />
+          )}
+          <div style={{ marginTop: 6, color: 'var(--muted)', fontSize: 10.5 }}>
+            Grades discount the score contribution: A ×1.00 · B ×0.95 · C ×0.85 · D ×0.75.
+            Every accept/reject is recorded in the audit log.
+          </div>
+        </div>
       )}
 
       {hasAI && aiAnalysis && (
@@ -274,8 +507,9 @@ export const EvidenceWidget: React.FC<EvidenceWidgetProps> = ({
                 className="btn sm"
                 onClick={() => onAcceptSuggestedScore(Math.round(aiAnalysis.suggested_score!))}
                 disabled={disabled}
+                title="Sets your numeric answer to the AI-suggested score. Does NOT verify the evidence."
               >
-                Accept score
+                Use as my answer
               </button>
             )}
           </div>
@@ -283,6 +517,13 @@ export const EvidenceWidget: React.FC<EvidenceWidgetProps> = ({
             <div style={{ marginTop: 6, color: 'var(--ink-2)', lineHeight: 1.5, fontSize: 12 }}>
               {aiAnalysis.observations}
             </div>
+          )}
+          {keyFindings.length > 0 && (
+            <ul style={{ margin: '6px 0 0', paddingLeft: 18, color: 'var(--ink-2)', fontSize: 11.5, lineHeight: 1.5 }}>
+              {keyFindings.map((f, i) => (
+                <li key={i}>{f}</li>
+              ))}
+            </ul>
           )}
         </div>
       )}

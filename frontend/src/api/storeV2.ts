@@ -49,7 +49,10 @@ interface V2State {
       observations: string | null;
       confidence: string | null;
       analyzed_at: string | null;
+      key_findings?: string[] | null;
     } | null;
+    evidence_status?: string | null;
+    evidence_grade?: string | null;
   }>;
   cmmsUploads: CMMSUpload[];
   cmmsLoading: boolean;
@@ -109,6 +112,11 @@ interface V2State {
   }>;
   deleteEvidence: (assessmentId: number, questionId: number) => Promise<void>;
   analyzeEvidence: (assessmentId: number, questionId: number) => Promise<AIEvidenceAnalysis>;
+  setEvidenceStatus: (
+    assessmentId: number,
+    questionId: number,
+    body: { status: string; evidence_grade?: string; note?: string },
+  ) => Promise<void>;
 
   // CMMS
   loadCMMSUploads: (assessmentId: number) => Promise<void>;
@@ -217,10 +225,16 @@ export const useV2Store = create<V2State>((set, get) => ({
             notes: r.evidence_notes || '',
           };
         }
-        if (r.evidence_file || r.ai_analysis) {
+        const meaningfulStatus =
+          r.evidence_status && r.evidence_status !== 'not_required'
+            ? r.evidence_status
+            : null;
+        if (r.evidence_file || r.ai_analysis || meaningfulStatus) {
           extras[r.question_id] = {
             evidence_file: r.evidence_file ?? null,
             ai_analysis: r.ai_analysis ?? null,
+            evidence_status: r.evidence_status ?? null,
+            evidence_grade: r.evidence_grade ?? null,
           };
         }
       }
@@ -325,8 +339,12 @@ export const useV2Store = create<V2State>((set, get) => ({
                     observations: meta.ai_reason,
                     confidence: meta.ai_confidence,
                     analyzed_at: new Date().toISOString(),
+                    key_findings: meta.key_findings ?? null,
                   }
                 : null,
+            // Upload starts a fresh verification cycle server-side.
+            evidence_status: meta.evidence_status ?? null,
+            evidence_grade: null,
           },
         },
       }));
@@ -364,13 +382,42 @@ export const useV2Store = create<V2State>((set, get) => ({
               observations: result.observations,
               confidence: result.confidence,
               analyzed_at: result.analyzed_at,
+              key_findings: result.key_findings ?? null,
             },
+            ...(result.evidence_status !== undefined
+              ? { evidence_status: result.evidence_status }
+              : {}),
           },
         },
       }));
       return result;
     } catch (e: any) {
       set({ error: e?.response?.data?.detail || e.message || 'AI analysis failed' });
+      throw e;
+    }
+  },
+
+  setEvidenceStatus: async (assessmentId, questionId, body) => {
+    try {
+      const res = await v2API.updateEvidenceStatus(assessmentId, questionId, body);
+      set((s) => ({
+        responseExtras: {
+          ...s.responseExtras,
+          [questionId]: {
+            ...(s.responseExtras[questionId] || {}),
+            evidence_status: res.evidence_status,
+            evidence_grade: res.evidence_grade,
+          },
+        },
+      }));
+      // Verification lifts/docks the evidence scoring cap — if scores are
+      // already loaded, refresh them so ScoresTab isn't stale. Fire-and-forget:
+      // calculateScores never throws (errors land in the store's error field).
+      if (get().scoringResult) {
+        void get().calculateScores(assessmentId);
+      }
+    } catch (e: any) {
+      set({ error: e?.response?.data?.detail || e.message || 'Failed to update evidence status' });
       throw e;
     }
   },
